@@ -77,6 +77,8 @@ require "application list cap enforced helper-side" 'MAX_APPS' src/helper/ebpf.r
 require "fixed hand-assembled program" 'fn build_program' src/helper/ebpf.rs
 require "app names validated helper-side" 'fn valid_app_name' src/profile.rs
 require "app mark distinct from wireguard mark" 'APP_FW_MARK' src/helper/ebpf.rs
+require "uplink DNS pin count capped" 'MAX_DNS_SERVERS' src/helper/wireguard.rs
+require "resolv.conf trust checked before DNS pinning" 'group/other-writable resolv.conf' src/helper/wireguard.rs
 
 echo
 if [[ "${FAIL}" -eq 0 ]]; then

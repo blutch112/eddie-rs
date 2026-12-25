@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -43,6 +44,11 @@ struct RouteState {
     network: IpNet,
     #[serde(default = "tunnel_device")]
     dev: String,
+    /// Gateway for pinned host routes (uplink DNS servers reached through
+    /// a router); None for plain device routes (tunnel routes, connected
+    /// LAN subnets, connected DNS servers).
+    #[serde(default)]
+    via: Option<String>,
 }
 
 fn tunnel_device() -> String {
@@ -57,6 +63,15 @@ struct LanRoute {
     network: IpNet,
     dev: String,
 }
+
+/// resolv.conf(5) file applications use for DNS resolution. In application
+/// mode the helper pins the non-loopback servers listed there outside the
+/// tunnel, so marked processes can still resolve names.
+const RESOLV_CONF: &str = "/etc/resolv.conf";
+/// Maximum size of the resolv.conf file read by the helper.
+const MAX_RESOLV_CONF_BYTES: u64 = 64 * 1024;
+/// Maximum number of uplink DNS servers pinned outside the tunnel.
+const MAX_DNS_SERVERS: usize = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RuleState {
@@ -137,6 +152,9 @@ pub struct WireGuardManager<R> {
     /// attachment is gone from memory while the cgroup attachment persists
     /// (inert without the fwmark rule, replaced on the next attach).
     attachment: Mutex<Option<BpfAttachment>>,
+    /// resolv.conf(5) path used for uplink DNS discovery in application
+    /// mode (overridable in tests).
+    resolv_conf: PathBuf,
 }
 
 impl<R: CommandRunner> WireGuardManager<R> {
@@ -146,6 +164,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
             state_path,
             bpf: Box::new(SysBpf),
             attachment: Mutex::new(None),
+            resolv_conf: PathBuf::from(RESOLV_CONF),
         })
     }
 
@@ -157,7 +176,15 @@ impl<R: CommandRunner> WireGuardManager<R> {
             state_path,
             bpf,
             attachment: Mutex::new(None),
+            resolv_conf: PathBuf::from(RESOLV_CONF),
         })
+    }
+
+    /// Test-only builder overriding the resolv.conf path.
+    #[cfg(test)]
+    fn with_resolv_conf(mut self, path: PathBuf) -> Self {
+        self.resolv_conf = path;
+        self
     }
 
     pub fn apply(&self, profile: &WireGuardProfile, kill_switch: bool) -> Result<String> {
@@ -381,6 +408,10 @@ impl<R: CommandRunner> WireGuardManager<R> {
             self.configure_lan_routes(&lan_routes, state)?;
         }
         if let Some(apps) = apps {
+            // Keep the uplink DNS servers reachable directly for marked
+            // processes: their queries would otherwise be diverted into
+            // the tunnel, where the direct resolver is unreachable.
+            self.configure_dns_pins(state)?;
             // Application mode: arm the eBPF marking program last, after the
             // tunnel routes exist, so intermediate states fail closed towards
             // the tunnel. DNS is deliberately left on the direct connection:
@@ -445,9 +476,13 @@ impl<R: CommandRunner> WireGuardManager<R> {
             state.routes.push(RouteState {
                 network: *network,
                 dev: tunnel_device(),
+                via: None,
             });
             self.write_state(Some(state))?;
-            self.run_checked(Program::Ip, &route_args(network, INTERFACE_NAME, "add"))?;
+            self.run_checked(
+                Program::Ip,
+                &route_args(network, INTERFACE_NAME, None, "add"),
+            )?;
         }
         Ok(())
     }
@@ -499,11 +534,107 @@ impl<R: CommandRunner> WireGuardManager<R> {
             state.routes.push(RouteState {
                 network: route.network,
                 dev: route.dev.clone(),
+                via: None,
             });
             self.write_state(Some(state))?;
-            self.run_checked(Program::Ip, &route_args(&route.network, &route.dev, "add"))?;
+            self.run_checked(
+                Program::Ip,
+                &route_args(&route.network, &route.dev, None, "add"),
+            )?;
         }
         Ok(())
+    }
+
+    /// Pins the uplink DNS servers outside the tunnel in application mode.
+    ///
+    /// A marked process creates its DNS query socket with the application
+    /// mark, so a query sent to a non-loopback resolver would be diverted
+    /// into the tunnel, where the direct resolver is unreachable. Each
+    /// server listed in resolv.conf(5) gets a host route in the dedicated
+    /// table via its main-table device (and gateway when there is one),
+    /// exactly like keep-lan pins connected subnets. Loopback resolvers
+    /// (the systemd-resolved stub) need no pin: the local table (priority
+    /// 0) already wins over the fwmark rule.
+    ///
+    /// Discovery is best effort per server: an unreadable or untrusted
+    /// resolv.conf, or a server whose main-table route cannot be resolved,
+    /// only skips that server (logged); journal and route-add failures
+    /// propagate like every other tunnel resource.
+    fn configure_dns_pins(&self, state: &mut ActiveState) -> Result<()> {
+        for server in self.discover_dns_servers() {
+            let Some((dev, via)) = self.resolve_dns_route(server) else {
+                continue;
+            };
+            let network = IpNet::from(server);
+            state.routes.push(RouteState {
+                network,
+                dev: dev.clone(),
+                via: via.clone(),
+            });
+            self.write_state(Some(state))?;
+            self.run_checked(
+                Program::Ip,
+                &route_args(&network, &dev, via.as_deref(), "add"),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Reads the DNS servers applications will actually use, from
+    /// resolv.conf(5). Best effort: an unreadable, too large or untrusted
+    /// file yields no server.
+    fn discover_dns_servers(&self) -> Vec<IpAddr> {
+        let path = &self.resolv_conf;
+        let Ok(metadata) = fs::metadata(path) else {
+            return Vec::new();
+        };
+        // The file must not be writable by group or others: otherwise any
+        // local user could pin an arbitrary address outside the tunnel for
+        // marked processes. Root-owned and systemd-resolve-owned files
+        // (mode 0644) pass; the parsed values are validated IP addresses
+        // used as inert route arguments.
+        if metadata.mode() & 0o022 != 0 {
+            tracing::warn!(
+                path = %path.display(),
+                "refusing to pin DNS servers from a group/other-writable resolv.conf"
+            );
+            return Vec::new();
+        }
+        if metadata.len() > MAX_RESOLV_CONF_BYTES {
+            tracing::warn!(path = %path.display(), "resolv.conf too large; DNS pinning skipped");
+            return Vec::new();
+        }
+        match fs::read_to_string(path) {
+            Ok(content) => parse_resolv_conf(&content),
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "cannot read resolv.conf; DNS pinning skipped");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Resolves the main-table route of a DNS server: returns the device
+    /// and the optional gateway, or None when the server needs no pin
+    /// (loopback, local, tunnel interface) or the route cannot be parsed.
+    fn resolve_dns_route(&self, server: IpAddr) -> Option<(String, Option<String>)> {
+        let mut args = Vec::new();
+        if server.is_ipv6() {
+            args.push("-6".into());
+        }
+        args.extend(strings(&["route", "get", &server.to_string()]));
+        let output = match self.runner.run(Program::Ip, &args, None) {
+            Ok(output) if output.success() => output,
+            _ => {
+                tracing::warn!(%server, "cannot resolve the main-table route of a DNS server; pin skipped");
+                return None;
+            }
+        };
+        let line = String::from_utf8_lossy(&output.stdout);
+        let (dev, via) = parse_route_get(&line)?;
+        if dev == INTERFACE_NAME || dev == "lo" {
+            return None;
+        }
+        Some((dev, via))
     }
 
     fn configure_dns(&self, profile: &WireGuardProfile, state: &mut ActiveState) -> Result<()> {
@@ -598,7 +729,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
         for route in state.routes.iter().rev() {
             self.cleanup_command(
                 Program::Ip,
-                route_args(&route.network, &route.dev, "del"),
+                route_args(&route.network, &route.dev, route.via.as_deref(), "del"),
                 &mut first_error,
             );
         }
@@ -857,21 +988,82 @@ fn app_rule_args(ipv6: bool, operation: &str) -> Vec<String> {
     args
 }
 
-fn route_args(network: &IpNet, dev: &str, operation: &str) -> Vec<String> {
+fn route_args(network: &IpNet, dev: &str, via: Option<&str>, operation: &str) -> Vec<String> {
     let mut args = Vec::new();
     if network.addr().is_ipv6() {
         args.push("-6".into());
     }
-    args.extend(strings(&[
-        "route",
-        operation,
-        &network.to_string(),
-        "dev",
-        dev,
-        "table",
-        &ROUTE_TABLE.to_string(),
-    ]));
+    args.extend(strings(&["route", operation, &network.to_string()]));
+    if let Some(via) = via {
+        args.extend(strings(&["via", via]));
+    }
+    args.extend(strings(&["dev", dev, "table", &ROUTE_TABLE.to_string()]));
     args
+}
+
+/// Validates a kernel device name (alphanumeric, `_`, `-`, `.`, 64 chars
+/// maximum). Arguments stay inert data: no shell is involved anywhere.
+fn valid_device_name(dev: &str) -> bool {
+    !dev.is_empty()
+        && dev.len() <= 64
+        && dev
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Parses the nameserver lines of a resolv.conf(5) file. Loopback,
+/// unspecified and multicast servers are skipped: loopback resolvers (the
+/// systemd-resolved stub) are already reached through the local table
+/// (priority 0), before any fwmark rule. Comments (`#` and `;`) and
+/// invalid lines are ignored; the list is deduplicated and capped.
+fn parse_resolv_conf(content: &str) -> Vec<IpAddr> {
+    let mut servers: Vec<IpAddr> = Vec::new();
+    for line in content.lines() {
+        let line = line.split(['#', ';']).next().unwrap_or("");
+        let mut tokens = line.split_whitespace();
+        if tokens.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(ip) = tokens.next().and_then(|token| token.parse::<IpAddr>().ok()) else {
+            continue;
+        };
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+            continue;
+        }
+        if !servers.contains(&ip) {
+            servers.push(ip);
+        }
+        if servers.len() >= MAX_DNS_SERVERS {
+            break;
+        }
+    }
+    servers
+}
+
+/// Parses the first line of an `ip route get <addr>` output. Returns the
+/// device and the optional gateway, or None for non-unicast results
+/// (local, blackhole, unreachable…), malformed output or invalid device
+/// names.
+fn parse_route_get(output: &str) -> Option<(String, Option<String>)> {
+    let line = output.lines().next()?;
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let first = tokens.first()?;
+    // The first token must be the queried address; keyword results
+    // (local, blackhole, unreachable, prohibit, throw, nat, broadcast)
+    // are rejected by the address parse below.
+    first.parse::<IpAddr>().ok()?;
+    let dev_index = tokens.iter().position(|token| *token == "dev")?;
+    let dev = tokens.get(dev_index + 1)?;
+    if !valid_device_name(dev) {
+        return None;
+    }
+    let via = tokens
+        .iter()
+        .position(|token| *token == "via")
+        .and_then(|index| tokens.get(index + 1))
+        .and_then(|value| value.parse::<IpAddr>().ok())
+        .map(|ip| ip.to_string());
+    Some(((*dev).to_string(), via))
 }
 
 /// Parses one line of `ip -o route show table main scope link`.
@@ -884,12 +1076,7 @@ fn parse_connected_route(line: &str) -> Option<LanRoute> {
     let tokens: Vec<&str> = tokens.collect();
     let dev_index = tokens.iter().position(|token| *token == "dev")?;
     let dev = tokens.get(dev_index + 1)?;
-    let valid = !dev.is_empty()
-        && dev.len() <= 64
-        && dev
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
-    if !valid {
+    if !valid_device_name(dev) {
         return None;
     }
     Some(LanRoute {
@@ -971,6 +1158,7 @@ mod tests {
         active: AtomicBool,
         handshake: Mutex<Option<u64>>,
         lan_output: Mutex<Vec<u8>>,
+        route_get_output: Mutex<Vec<u8>>,
     }
 
     impl FakeRunner {
@@ -1024,6 +1212,16 @@ mod tests {
                     code: Some(1),
                     stdout: Vec::new(),
                     stderr: b"No such file or directory".to_vec(),
+                });
+            }
+            if program == Program::Ip
+                && args.contains(&"route".into())
+                && args.contains(&"get".into())
+            {
+                return Ok(CommandOutput {
+                    code: Some(0),
+                    stdout: self.route_get_output.lock().expect("route_get").clone(),
+                    stderr: Vec::new(),
                 });
             }
             if program == Program::Ip
@@ -1597,5 +1795,147 @@ mod tests {
         // 15 usable characters, NUL-padded.
         assert_eq!(&key[..15], b"a-very-long-app");
         assert_eq!(key[15], 0);
+    }
+
+    #[test]
+    fn parse_resolv_conf_skips_loopback_comments_and_invalid_lines() {
+        let content = "\
+# comment
+nameserver 127.0.0.53
+; another comment
+nameserver 10.0.2.3
+nameserver 10.0.2.3
+nameserver ::1
+nameserver 0.0.0.0
+nameserver 224.0.0.1
+nameserver not-an-ip
+search example.com
+nameserver 2001:db8::53 # inline comment
+";
+        let servers = parse_resolv_conf(content);
+        assert_eq!(
+            servers,
+            vec![
+                "10.0.2.3".parse::<IpAddr>().expect("ip"),
+                "2001:db8::53".parse::<IpAddr>().expect("ip"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_resolv_conf_caps_the_server_list() {
+        let content = (0..20)
+            .map(|i| format!("nameserver 10.0.0.{i}\n"))
+            .collect::<String>();
+        assert_eq!(parse_resolv_conf(&content).len(), MAX_DNS_SERVERS);
+    }
+
+    #[test]
+    fn parse_route_get_extracts_device_and_gateway() {
+        assert_eq!(
+            parse_route_get("10.0.2.3 dev ens6 src 10.0.2.15 uid 1000\n"),
+            Some(("ens6".to_string(), None))
+        );
+        assert_eq!(
+            parse_route_get("10.9.9.9 via 10.0.2.2 dev ens6 src 10.0.2.15 uid 1000\n"),
+            Some(("ens6".to_string(), Some("10.0.2.2".to_string())))
+        );
+        assert_eq!(
+            parse_route_get("2001:db8::53 via fe80::1 dev ens6 src 2001:db8::5 uid 1000\n"),
+            Some(("ens6".to_string(), Some("fe80::1".to_string())))
+        );
+        // Non-unicast, malformed or device-less results are rejected.
+        assert_eq!(
+            parse_route_get("local 127.0.0.53 dev lo src 127.0.0.1 uid 0\n"),
+            None
+        );
+        assert_eq!(parse_route_get("blackhole 10.0.0.0/8\n"), None);
+        assert_eq!(parse_route_get("unreachable 10.0.0.0/8\n"), None);
+        assert_eq!(parse_route_get(""), None);
+        assert_eq!(parse_route_get("10.0.2.3 dev en$s6 src 10.0.2.15\n"), None);
+        assert_eq!(parse_route_get("10.0.2.3\n"), None);
+    }
+
+    #[test]
+    fn app_mode_pins_uplink_dns_servers_outside_the_tunnel() {
+        let (directory, manager, _bpf) = manager_with_bpf(FakeRunner::default());
+        let resolv = directory.path().join("resolv.conf");
+        std::fs::write(
+            &resolv,
+            "# comment\nnameserver 127.0.0.53\nnameserver 10.0.2.3\nnameserver 10.0.2.3\nnameserver not-an-ip\n",
+        )
+        .expect("resolv.conf");
+        let manager = manager.with_resolv_conf(resolv);
+        *manager.runner.route_get_output.lock().expect("route_get") =
+            b"10.0.2.3 dev ens6 src 10.0.2.15 uid 1000\n".to_vec();
+        let apps = Some(vec!["firefox".to_string()]);
+        manager
+            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps)
+            .expect("apply app mode");
+        let calls = manager.runner.calls();
+        // The uplink server is pinned as a /32 host route via its physical
+        // device in the dedicated table.
+        assert!(calls.iter().any(|call| {
+            call.program == Program::Ip
+                && call.args.contains(&"route".into())
+                && call.args.contains(&"add".into())
+                && call.args.contains(&"10.0.2.3/32".into())
+                && call.args.contains(&"ens6".into())
+                && call.args.contains(&ROUTE_TABLE.to_string())
+        }));
+        // The loopback stub is not pinned: the local table already wins.
+        assert!(!calls
+            .iter()
+            .any(|call| call.args.contains(&"127.0.0.53/32".into())));
+        // The pin is journaled for cleanup.
+        let state = std::fs::read_to_string(directory.path().join("state.json")).expect("state");
+        assert!(state.contains("10.0.2.3/32"));
+        // Disconnect removes the pin.
+        manager.remove().expect("remove");
+        let calls = manager.runner.calls();
+        assert!(calls.iter().any(|call| {
+            call.args.contains(&"route".into())
+                && call.args.contains(&"del".into())
+                && call.args.contains(&"10.0.2.3/32".into())
+                && call.args.contains(&"ens6".into())
+        }));
+    }
+
+    #[test]
+    fn app_mode_pins_dns_server_behind_a_gateway_with_via() {
+        let (directory, manager, _bpf) = manager_with_bpf(FakeRunner::default());
+        let resolv = directory.path().join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 10.9.9.9\n").expect("resolv.conf");
+        let manager = manager.with_resolv_conf(resolv);
+        *manager.runner.route_get_output.lock().expect("route_get") =
+            b"10.9.9.9 via 10.0.2.2 dev ens6 src 10.0.2.15 uid 1000\n".to_vec();
+        let apps = Some(vec!["firefox".to_string()]);
+        manager
+            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps)
+            .expect("apply app mode");
+        let calls = manager.runner.calls();
+        let pin = calls
+            .iter()
+            .find(|call| {
+                call.args.contains(&"route".into())
+                    && call.args.contains(&"add".into())
+                    && call.args.contains(&"10.9.9.9/32".into())
+            })
+            .expect("pin route add");
+        // The gateway is preserved in both the add and the delete commands.
+        let via_index = pin.args.iter().position(|arg| arg == "via").expect("via");
+        assert_eq!(pin.args[via_index + 1], "10.0.2.2");
+        manager.remove().expect("remove");
+        let calls = manager.runner.calls();
+        let del = calls
+            .iter()
+            .find(|call| {
+                call.args.contains(&"route".into())
+                    && call.args.contains(&"del".into())
+                    && call.args.contains(&"10.9.9.9/32".into())
+            })
+            .expect("pin route del");
+        let via_index = del.args.iter().position(|arg| arg == "via").expect("via");
+        assert_eq!(del.args[via_index + 1], "10.0.2.2");
     }
 }

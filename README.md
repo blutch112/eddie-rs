@@ -65,7 +65,7 @@ The helper **never spawns a shell**. Executables are looked up in fixed system l
 - **logging** for debugging: `-v`/`-vv`/`-vvv` on stderr and `--log-file <path>` (mode `0600`), without any secret;
 - AirVPN bootstrap with **pinned** RSA key, manifest key rotations refused by default, no HTTP redirect followed, bounded responses and strict XML;
 - credentials and key cache in `0600` with `O_NOFOLLOW`, secrets zeroized;
-- 137 tests: unit tests with a fake system executor, a mock AirVPN server replaying the encrypted protocol, CLI/integration tests and a privileged E2E in a disposable namespace;
+- 142 tests: unit tests with a fake system executor, a mock AirVPN server replaying the encrypted protocol, CLI/integration tests and a privileged E2E in a disposable namespace;
 - CI workflow (format, clippy `-D warnings`, tests), **security workflow** (static tripwires, runtime invariants, `cargo-audit`, gitleaks — see `.github/workflows/security.yml`) and release workflow (tagged `v*` builds, checksums and publishes the release tarball); contribution guide in `CONTRIBUTING.md`.
 
 ## Runtime prerequisites
@@ -264,10 +264,10 @@ Limitations, by design:
 - matching is on the **process name** (comm), not the binary path: two different binaries with the same process name are treated identically, and wrapper launchers (flatpak, snap, `env` wrappers) may show a different name than expected — check `eddie-rs apps list` (column "Binary (process name)");
 - only **new** sockets are marked: restart an application after connecting if it was already running;
 - `--apps` refuses `--kill-switch` and `--keep-lan` (the Network Lock would block the direct traffic of non-selected applications); the two features are mutually exclusive;
-- DNS stays on the direct connection in app mode: the system resolver is not a selected application;
+- DNS stays on the direct connection in app mode: the system resolver is not a selected application. To keep that true for selected applications too, the helper **pins the uplink DNS servers** listed in `resolv.conf(5)` as host routes (/32, /128) via their main-table device (and gateway) in the dedicated table — the same mechanism as `--keep-lan`. Loopback resolvers (the systemd-resolved stub `127.0.0.53`) need no pin: the local table (priority 0) already wins over the fwmark rule. Discovery is best effort per server (cap 8, file ≤ 64 KiB, not group/other-writable), journaled and removed on `disconnect`;
 - requires kernel >= 5.8 with cgroup v2; the helper service carries `CAP_BPF` and `CAP_PERFMON` for this feature (see [SECURITY.md](SECURITY.md)).
 
-Validated on the real service (Fedora 45 VM, real account): a selected test binary exits through the AirVPN IP while a non-selected `curl` keeps the real public IP, across connect/disconnect cycles and helper restarts.
+Validated on the real service (Fedora 45, Ubuntu 24.04 and Debian 12 VMs, real account): a selected test binary exits through the AirVPN IP while a non-selected `curl` keeps the real public IP, across connect/disconnect cycles and helper restarts — including on Debian 12 whose `resolv.conf` points directly at an uplink resolver (uplink mode), thanks to the DNS pinning.
 
 ### Other commands
 

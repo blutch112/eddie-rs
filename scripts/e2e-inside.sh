@@ -176,6 +176,11 @@ if [[ -e /run/eddie-rs/state.json ]]; then
     echo "Root state still exists after failed app-mode connect" >&2
     fail_with_logs
 fi
+# The dedicated table must be empty too (DNS pins are journaled routes).
+if ip route show table 51820 | grep -q . || ip -6 route show table 51820 | grep -q .; then
+    echo "Dedicated table still has routes after failed app-mode connect" >&2
+    fail_with_logs
+fi
 # An empty selection is refused client-side before anything reaches the helper.
 printf 'apps = []\n' >/tmp/eddie-rs-e2e-client/apps.toml
 if ./target/debug/eddie-rs --config /tmp/eddie-rs-e2e-client/airvpn.toml --socket "${SOCKET}" \
