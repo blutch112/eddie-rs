@@ -94,8 +94,10 @@ fi
 # --- 4. Shell completions ----------------------------------------------------
 # Pre-generated scripts committed in examples/completions/ (kept in sync with
 # the CLI by tests/completions_fresh.rs). Distribution variants are handled by
-# probing several standard target directories.
-log "Installing shell completions (bash, zsh, fish) when target directories exist."
+# probing several standard target directories; when none exists yet (shell not
+# installed), the primary directory is created so the completion is ready if
+# the shell is installed later.
+log "Installing shell completions (bash, zsh, fish)."
 copy_completion() { # <source file> <dir 1> <dir 2> <target name>
     local src="$1" name="$4" dir
     for dir in "$2" "$3"; do
@@ -104,7 +106,12 @@ copy_completion() { # <source file> <dir 1> <dir 2> <target name>
                 && log "Installed ${name} in ${dir}." && return 0
         fi
     done
-    warn "No completion directory for ${name}: skipped (manual copy from examples/completions/)."
+    if "${SUDO[@]}" mkdir -p "$2" \
+        && "${SUDO[@]}" install -m 0644 "${src}" "$2/${name}"; then
+        log "Installed ${name} in $2 (directory created)."
+    else
+        warn "Could not install ${name}: manual copy from examples/completions/."
+    fi
     return 0
 }
 copy_completion "${SCRIPT_DIR}/examples/completions/eddie-rs.bash" \
