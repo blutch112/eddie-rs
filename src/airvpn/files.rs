@@ -21,6 +21,7 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
+use crate::{tr, trf};
 
 // SAFETY: geteuid takes no argument and has no security prerequisite.
 fn euid() -> u32 {
@@ -29,25 +30,28 @@ fn euid() -> u32 {
 
 fn check_parent_dir(dir: &Path, allow_root: bool) -> Result<()> {
     let metadata = fs::metadata(dir).map_err(|error| {
-        Error::Config(format!("répertoire {} illisible : {error}", dir.display()))
+        Error::Config(trf!("cannot read directory {0}: {1}", dir.display(), error))
     })?;
     if !metadata.is_dir() {
-        return Err(Error::Config(format!(
-            "{} n’est pas un répertoire",
-            dir.display()
-        )));
+        return Err(Error::Config(trf!("{0} is not a directory", dir.display())));
     }
     let owner_ok = metadata.uid() == euid() || (allow_root && metadata.uid() == 0);
     if !owner_ok {
-        return Err(Error::Config(format!(
-            "le répertoire {} doit appartenir à l’utilisateur courant{}",
-            dir.display(),
-            if allow_root { " ou à root" } else { "" }
-        )));
+        return Err(Error::Config(if allow_root {
+            trf!(
+                "directory {0} must be owned by the current user or root",
+                dir.display()
+            )
+        } else {
+            trf!(
+                "directory {0} must be owned by the current user",
+                dir.display()
+            )
+        }));
     }
     if metadata.permissions().mode() & 0o022 != 0 {
-        return Err(Error::Config(format!(
-            "le répertoire {} est inscriptible par le groupe ou les autres",
+        return Err(Error::Config(trf!(
+            "directory {0} is writable by group or others",
             dir.display()
         )));
     }
@@ -60,17 +64,18 @@ fn read_bounded(file: fs::File, path: &Path, max_bytes: usize) -> Result<Zeroizi
     let mut bytes: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > max_bytes {
-        return Err(Error::Config(format!(
-            "{} est trop volumineux (limite {max_bytes} octets)",
-            path.display()
+        return Err(Error::Config(trf!(
+            "{0} is too large (limit {1} bytes)",
+            path.display(),
+            max_bytes
         )));
     }
     // Validation by borrowing before conversion: no non-zeroized
     // plaintext copy on the error path.
     std::str::from_utf8(&bytes)
-        .map_err(|_| Error::Config(format!("{} n’est pas de l’UTF-8 valide", path.display())))?;
+        .map_err(|_| Error::Config(trf!("{0} is not valid UTF-8", path.display())))?;
     Ok(Zeroizing::new(
-        String::from_utf8(bytes.to_vec()).expect("UTF-8 validé par emprunt"),
+        String::from_utf8(bytes.to_vec()).expect("UTF-8 validated by borrowing"),
     ))
 }
 
@@ -84,34 +89,30 @@ pub fn read_private_file(path: &Path, max_bytes: usize) -> Result<Zeroizing<Stri
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
-        .map_err(|error| {
-            Error::Config(format!(
-                "ouverture de {} impossible : {error}",
-                path.display()
-            ))
-        })?;
+        .map_err(|error| Error::Config(trf!("cannot open {0}: {1}", path.display(), error)))?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Err(Error::Config(format!(
-            "{} doit être un fichier régulier",
+        return Err(Error::Config(trf!(
+            "{0} must be a regular file",
             path.display()
         )));
     }
     if metadata.len() > max_bytes as u64 {
-        return Err(Error::Config(format!(
-            "{} est trop volumineux (limite {max_bytes} octets)",
-            path.display()
+        return Err(Error::Config(trf!(
+            "{0} is too large (limit {1} bytes)",
+            path.display(),
+            max_bytes
         )));
     }
     if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(Error::Config(format!(
-            "permissions trop larges sur {} ; exécutez chmod 600",
+        return Err(Error::Config(trf!(
+            "permissions too open on {0}; run chmod 600",
             path.display()
         )));
     }
     if metadata.uid() != euid() {
-        return Err(Error::Config(format!(
-            "{} doit appartenir à l’utilisateur courant",
+        return Err(Error::Config(trf!(
+            "{0} must be owned by the current user",
             path.display()
         )));
     }
@@ -129,34 +130,30 @@ pub fn read_config_file(path: &Path, max_bytes: usize) -> Result<Zeroizing<Strin
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
-        .map_err(|error| {
-            Error::Config(format!(
-                "ouverture de {} impossible : {error}",
-                path.display()
-            ))
-        })?;
+        .map_err(|error| Error::Config(trf!("cannot open {0}: {1}", path.display(), error)))?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Err(Error::Config(format!(
-            "{} doit être un fichier régulier",
+        return Err(Error::Config(trf!(
+            "{0} must be a regular file",
             path.display()
         )));
     }
     if metadata.len() > max_bytes as u64 {
-        return Err(Error::Config(format!(
-            "{} est trop volumineux (limite {max_bytes} octets)",
-            path.display()
+        return Err(Error::Config(trf!(
+            "{0} is too large (limit {1} bytes)",
+            path.display(),
+            max_bytes
         )));
     }
     if metadata.permissions().mode() & 0o022 != 0 {
-        return Err(Error::Config(format!(
-            "{} est inscriptible par le groupe ou les autres ; corrigez les permissions",
+        return Err(Error::Config(trf!(
+            "{0} is writable by group or others; fix the permissions",
             path.display()
         )));
     }
     if metadata.uid() != euid() && metadata.uid() != 0 {
-        return Err(Error::Config(format!(
-            "{} doit appartenir à l’utilisateur courant ou à root",
+        return Err(Error::Config(trf!(
+            "{0} must be owned by the current user or root",
             path.display()
         )));
     }
@@ -164,12 +161,9 @@ pub fn read_config_file(path: &Path, max_bytes: usize) -> Result<Zeroizing<Strin
 }
 
 pub fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        Error::Config(format!(
-            "chemin sans répertoire parent : {}",
-            path.display()
-        ))
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::Config(trf!("path has no parent directory: {0}", path.display())))?;
     if !parent.exists() {
         fs::create_dir_all(parent)?;
         // Only a directory we just created is set to 0700.
@@ -178,7 +172,7 @@ pub fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
     check_parent_dir(parent, false)?;
     let file_name = path
         .file_name()
-        .ok_or_else(|| Error::Config(format!("nom de fichier invalide : {}", path.display())))?;
+        .ok_or_else(|| Error::Config(trf!("invalid file name: {0}", path.display())))?;
     let temporary = parent.join(format!(
         ".{}.{}.{}.tmp",
         file_name.to_string_lossy(),
@@ -197,7 +191,7 @@ pub fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.uid() != euid() {
             return Err(Error::Config(
-                "fichier temporaire inattendu (type ou propriétaire)".into(),
+                tr!("unexpected temporary file (type or owner)").into_owned(),
             ));
         }
         file.write_all(content)?;
@@ -222,26 +216,26 @@ mod tests {
     fn private_file_round_trip_and_permission_checks() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("secret.toml");
-        write_private_file(&path, b"login = \"foo\"\n").expect("écriture");
-        let metadata = fs::metadata(&path).expect("métadonnées");
+        write_private_file(&path, b"login = \"foo\"\n").expect("write");
+        let metadata = fs::metadata(&path).expect("metadata");
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-        let content = read_private_file(&path, 1024).expect("lecture");
+        let content = read_private_file(&path, 1024).expect("read");
         assert_eq!(content.as_str(), "login = \"foo\"\n");
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
-        let error = read_private_file(&path, 1024).expect_err("0644 refusé");
+        let error = read_private_file(&path, 1024).expect_err("0644 refused");
         assert!(error.to_string().contains("chmod 600"));
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
-        let error = read_private_file(&path, 4).expect_err("taille limitée");
-        assert!(error.to_string().contains("volumineux"));
+        let error = read_private_file(&path, 4).expect_err("size limit");
+        assert!(error.to_string().contains("too large"));
     }
 
     #[test]
     fn rejects_symlinks() {
         let directory = tempfile::tempdir().expect("tempdir");
         let target = directory.path().join("cible");
-        write_private_file(&target, b"secret").expect("écriture");
+        write_private_file(&target, b"secret").expect("write");
         let link = directory.path().join("lien");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
         assert!(read_private_file(&link, 1024).is_err());
@@ -252,11 +246,11 @@ mod tests {
     fn rejects_group_writable_parents_and_files() {
         let directory = tempfile::tempdir().expect("tempdir");
         let open_dir = directory.path().join("ouvert");
-        fs::create_dir(&open_dir).expect("répertoire");
+        fs::create_dir(&open_dir).expect("directory");
         fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o777)).expect("chmod");
         let path = open_dir.join("secret");
         assert!(write_private_file(&path, b"x").is_err());
-        fs::write(&path, b"x").expect("écriture directe");
+        fs::write(&path, b"x").expect("direct write");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
         assert!(read_private_file(&path, 1024).is_err());
         assert!(read_config_file(&path, 1024).is_err());
@@ -266,9 +260,9 @@ mod tests {
     fn config_file_accepts_0644_but_not_group_writable() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("airvpn.toml");
-        fs::write(&path, "require_tls = true\n").expect("écriture");
+        fs::write(&path, "require_tls = true\n").expect("write");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
-        let content = read_config_file(&path, 1024).expect("0644 accepté");
+        let content = read_config_file(&path, 1024).expect("0644 accepted");
         assert_eq!(content.as_str(), "require_tls = true\n");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).expect("chmod");
         assert!(read_config_file(&path, 1024).is_err());
@@ -278,22 +272,15 @@ mod tests {
     fn write_does_not_chmod_existing_directory() {
         let directory = tempfile::tempdir().expect("tempdir");
         let sub = directory.path().join("cache");
-        fs::create_dir(&sub).expect("répertoire");
+        fs::create_dir(&sub).expect("directory");
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).expect("chmod");
         let path = sub.join("manifest.xml");
-        write_private_file(&path, b"<manifest/>").expect("écriture");
+        write_private_file(&path, b"<manifest/>").expect("write");
         // The pre-existing directory keeps its permissions.
-        let mode = fs::metadata(&sub)
-            .expect("métadonnées")
-            .permissions()
-            .mode();
+        let mode = fs::metadata(&sub).expect("metadata").permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
         assert_eq!(
-            fs::metadata(&path)
-                .expect("métadonnées")
-                .permissions()
-                .mode()
-                & 0o777,
+            fs::metadata(&path).expect("metadata").permissions().mode() & 0o777,
             0o600
         );
     }

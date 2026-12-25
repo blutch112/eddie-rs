@@ -2,202 +2,370 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{value_parser, Arg, ArgAction, ArgMatches, Command};
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Cell, Color, Table};
-use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
 
 use eddie_rs::airvpn::{
     self, AirVpnClient, Cache, Config, ConnectAuthorization, ConnectOptions, Credentials,
-    HttpTransport, Manifest,
+    HttpTransport, Manifest, UserData,
 };
 use eddie_rs::client::Client;
+use eddie_rs::completions::{self, Scope};
 use eddie_rs::error::{Error, Result};
-use eddie_rs::profile;
+use eddie_rs::selector::{self, Selection, SelectionReason};
+use eddie_rs::{profile, tr, trf};
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "eddie-rs",
-    version,
-    about = "Client WireGuard Linux pour AirVPN, avec helper privilégié séparé"
-)]
-struct Cli {
-    #[arg(
-        long,
-        global = true,
-        default_value = "/run/eddie-rs/helper.sock",
-        help = "Socket Unix du helper"
-    )]
-    socket: PathBuf,
-    #[arg(
-        long,
-        global = true,
-        help = "Fichier de configuration AirVPN (défaut : ~/.config/eddie-rs/airvpn.toml)"
-    )]
-    config: Option<PathBuf>,
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Configure les identifiants AirVPN (saisie masquée) puis authentifie.
-    Init {
-        #[arg(long, help = "Login AirVPN (sinon demandé interactivement)")]
-        login: Option<String>,
-        #[arg(
-            long,
-            help = "Lire le mot de passe sur stdin au lieu du terminal (scripts)"
-        )]
-        password_stdin: bool,
-        #[arg(long, help = "Remplacer un fichier d’identifiants existant")]
-        force: bool,
-        #[arg(long, help = "Ne pas lancer le login après l’écriture")]
-        no_login: bool,
-    },
-    /// Authentifie auprès d'AirVPN et met en cache le manifest et les clés.
-    Login,
-    /// Liste les serveurs AirVPN dans un tableau, avec filtres.
-    Servers {
-        #[arg(long, help = "Filtre sur le code pays (ex. : de, nl, ch)")]
-        country: Option<String>,
-        #[arg(
-            long,
-            help = "Filtre sur le nom ou la ville (sous-chaîne, insensible à la casse)"
-        )]
-        search: Option<String>,
-        #[arg(long, help = "Nombre maximum de serveurs affichés")]
-        limit: Option<usize>,
-        #[arg(
-            long,
-            help = "Recharge le manifest auprès d'AirVPN (affichage seul, sans persister)"
-        )]
-        refresh: bool,
-    },
-    /// Établit le tunnel via le helper root : serveur AirVPN ou profil local.
-    Connect {
-        #[arg(
-            help = "Nom exact du serveur AirVPN (voir « eddie-rs servers »)",
-            required_unless_present = "profile"
-        )]
-        server: Option<String>,
-        #[arg(
-            short,
-            long,
-            conflicts_with = "server",
-            help = "Profil WireGuard .conf local au lieu d’un serveur AirVPN"
-        )]
-        profile: Option<PathBuf>,
-        #[arg(long, help = "Nom de la clé AirVPN (défaut : Default ou clé unique)")]
-        key: Option<String>,
-        #[arg(long, help = "Port WireGuard UDP (défaut : premier mode du manifest)")]
-        port: Option<u16>,
-        #[arg(
-            long,
-            help = "Conserve les sous-réseaux LAN connectés hors tunnel (découverts par le helper root)"
-        )]
-        keep_lan: bool,
-        #[arg(
-            long,
-            help = "Active le Network Lock nftables (bloque toute sortie hors tunnel)"
-        )]
-        kill_switch: bool,
-    },
-    /// Supprime le tunnel et restaure DNS, routes et pare-feu associés.
-    Disconnect,
-    /// Affiche l'état du tunnel sans dévoiler les clés.
-    Status,
-    /// Valide un profil WireGuard .conf local sans le connecter.
-    Validate {
-        #[arg(short, long)]
-        profile: PathBuf,
-    },
-    /// Génère le script de completion pour bash, zsh ou fish.
-    Completions {
-        #[arg(value_enum)]
-        shell: clap_complete::Shell,
-    },
+/// Builds the whole CLI. All user-facing strings are English source strings
+/// translated at runtime through the i18n catalog; using a single builder for
+/// parsing, `--help` and completion generation keeps them consistent.
+fn build_cli() -> Command {
+    Command::new("eddie-rs")
+        .version(env!("CARGO_PKG_VERSION"))
+        .about(
+            tr!("WireGuard client for Linux, focused on AirVPN, with a separate privileged helper")
+                .into_owned(),
+        )
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .arg(
+            Arg::new("socket")
+                .long("socket")
+                .global(true)
+                .default_value("/run/eddie-rs/helper.sock")
+                .value_parser(value_parser!(PathBuf))
+                .help(tr!("Unix socket of the root helper").into_owned()),
+        )
+        .arg(
+            Arg::new("config")
+                .long("config")
+                .global(true)
+                .value_parser(value_parser!(PathBuf))
+                .help(
+                    tr!("AirVPN configuration file (default: ~/.config/eddie-rs/airvpn.toml)")
+                        .into_owned(),
+                ),
+        )
+        .arg(
+            Arg::new("verbose")
+                .short('v')
+                .long("verbose")
+                .global(true)
+                .action(ArgAction::Count)
+                .help(tr!("Logging verbosity (-v: info, -vv: debug, -vvv: trace)").into_owned()),
+        )
+        .arg(
+            Arg::new("log-file")
+                .long("log-file")
+                .global(true)
+                .value_parser(value_parser!(PathBuf))
+                .help(tr!("Write debug logs to this file (mode 0600)").into_owned()),
+        )
+        .subcommand(
+            Command::new("init")
+                .about(tr!("Configure AirVPN credentials (hidden prompt) then authenticate").into_owned())
+                .arg(
+                    Arg::new("login")
+                        .long("login")
+                        .help(tr!("AirVPN login (otherwise asked interactively)").into_owned()),
+                )
+                .arg(
+                    Arg::new("password-stdin")
+                        .long("password-stdin")
+                        .action(ArgAction::SetTrue)
+                        .help(tr!("Read the password from stdin instead of the terminal (scripts)").into_owned()),
+                )
+                .arg(
+                    Arg::new("force")
+                        .long("force")
+                        .action(ArgAction::SetTrue)
+                        .help(tr!("Replace an existing credentials file").into_owned()),
+                )
+                .arg(
+                    Arg::new("no-login")
+                        .long("no-login")
+                        .action(ArgAction::SetTrue)
+                        .help(tr!("Do not log in after writing the credentials").into_owned()),
+                ),
+        )
+        .subcommand(
+            Command::new("login").about(
+                tr!("Authenticate with AirVPN and cache the manifest and keys").into_owned(),
+            ),
+        )
+        .subcommand(
+            Command::new("servers")
+                .about(tr!("List AirVPN servers in a table, with filters").into_owned())
+                .arg(
+                    Arg::new("country")
+                        .long("country")
+                        .help(tr!("Filter on country code (e.g. de, nl, ch)").into_owned()),
+                )
+                .arg(
+                    Arg::new("search")
+                        .long("search")
+                        .help(tr!("Filter on name or city (substring, case-insensitive)").into_owned()),
+                )
+                .arg(
+                    Arg::new("limit")
+                        .long("limit")
+                        .value_parser(value_parser!(usize))
+                        .help(tr!("Maximum number of servers displayed").into_owned()),
+                )
+                .arg(
+                    Arg::new("refresh")
+                        .long("refresh")
+                        .action(ArgAction::SetTrue)
+                        .help(tr!("Reload the manifest from AirVPN (display only, not persisted)").into_owned()),
+                ),
+        )
+        .subcommand(
+            Command::new("connect")
+                .about(
+                    tr!("Establish the tunnel through the root helper: fastest server, given server or local profile")
+                        .into_owned(),
+                )
+                .arg(
+                    Arg::new("target")
+                        .help(
+                            tr!("Server name, or 2-letter country code (e.g. ch) for the fastest server in that country; omit for the fastest overall")
+                                .into_owned(),
+                        )
+                        .conflicts_with("profile"),
+                )
+                .arg(
+                    Arg::new("profile")
+                        .short('p')
+                        .long("profile")
+                        .value_parser(value_parser!(PathBuf))
+                        .help(tr!("Local WireGuard .conf profile instead of an AirVPN server").into_owned()),
+                )
+                .arg(
+                    Arg::new("key")
+                        .long("key")
+                        .help(tr!("AirVPN key name (default: configured key or single key)").into_owned()),
+                )
+                .arg(
+                    Arg::new("port")
+                        .long("port")
+                        .value_parser(value_parser!(u16))
+                        .help(tr!("WireGuard UDP port (default: first mode of the manifest)").into_owned()),
+                )
+                .arg(
+                    Arg::new("keep-lan")
+                        .long("keep-lan")
+                        .action(ArgAction::SetTrue)
+                        .help(tr!("Keep directly connected LAN subnets outside the tunnel (discovered by the root helper)").into_owned()),
+                )
+                .arg(
+                    Arg::new("kill-switch")
+                        .long("kill-switch")
+                        .action(ArgAction::SetTrue)
+                        .help(tr!("Enable the nftables Network Lock (block any traffic outside the tunnel)").into_owned()),
+                ),
+        )
+        .subcommand(
+            Command::new("disconnect")
+                .about(tr!("Remove the tunnel and restore DNS, routes and firewall").into_owned()),
+        )
+        .subcommand(
+            Command::new("status")
+                .about(tr!("Show the tunnel state without revealing keys").into_owned()),
+        )
+        .subcommand(
+            Command::new("validate")
+                .about(tr!("Validate a local WireGuard .conf profile without connecting").into_owned())
+                .arg(
+                    Arg::new("profile")
+                        .short('p')
+                        .long("profile")
+                        .required(true)
+                        .value_parser(value_parser!(PathBuf)),
+                ),
+        )
+        .subcommand(
+            Command::new("profiles")
+                .about(tr!("List AirVPN WireGuard keys and manage the default key").into_owned())
+                .subcommand(
+                    Command::new("default")
+                        .about(tr!("Set the default WireGuard key used by 'eddie-rs connect'").into_owned())
+                        .arg(
+                            Arg::new("name")
+                                .help(tr!("Key name, as shown by 'eddie-rs profiles'").into_owned())
+                                .required_unless_present("clear")
+                                .conflicts_with("clear"),
+                        )
+                        .arg(
+                            Arg::new("clear")
+                                .long("clear")
+                                .action(ArgAction::SetTrue)
+                                .help(tr!("Remove the default key").into_owned()),
+                        ),
+                ),
+        )
+        .subcommand(
+            Command::new("account")
+                .about(tr!("Show AirVPN account information (read-only)").into_owned()),
+        )
+        .subcommand(
+            Command::new("completions")
+                .about(tr!("Generate or install shell completion scripts (bash, zsh, fish)").into_owned())
+                .arg(
+                    Arg::new("shell")
+                        .required(true)
+                        .value_parser(value_parser!(clap_complete::Shell))
+                        .help(tr!("Shell type: bash, zsh or fish").into_owned()),
+                )
+                .arg(
+                    Arg::new("install")
+                        .long("install")
+                        .action(ArgAction::SetTrue)
+                        .help(tr!("Install the completion script instead of printing it (system-wide, via sudo if needed)").into_owned()),
+                )
+                .arg(
+                    Arg::new("user")
+                        .long("user")
+                        .action(ArgAction::SetTrue)
+                        .requires("install")
+                        .help(tr!("Install for the current user only, without root").into_owned()),
+                ),
+        )
 }
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    eddie_rs::i18n::init();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Erreur : {error}");
+            eprintln!("{}", trf!("Error: {0}", error));
             ExitCode::FAILURE
         }
     }
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::parse();
-    let client = Client::new(cli.socket.clone());
-    match cli.command {
-        Command::Init {
-            login,
-            password_stdin,
-            force,
-            no_login,
-        } => command_init(&cli.config, login, password_stdin, force, no_login)?,
-        Command::Login => command_login(&cli.config)?,
-        Command::Servers {
-            country,
-            search,
-            limit,
-            refresh,
-        } => command_servers(&cli.config, country, search, limit, refresh)?,
-        Command::Connect {
-            server,
-            profile,
-            key,
-            port,
-            keep_lan,
-            kill_switch,
-        } => {
-            if let Some(path) = profile {
-                command_connect_profile(&client, &path, keep_lan, kill_switch)?;
+    let matches = build_cli().get_matches();
+    eddie_rs::logging::init(
+        matches.get_count("verbose"),
+        matches
+            .get_one::<PathBuf>("log-file")
+            .map(|path| path.as_path()),
+    )?;
+    let socket = matches
+        .get_one::<PathBuf>("socket")
+        .expect("default socket")
+        .clone();
+    let config_path = matches.get_one::<PathBuf>("config").cloned();
+    let client = Client::new(socket);
+    tracing::debug!(command = ?matches.subcommand_name(), "command received");
+    match matches.subcommand() {
+        Some(("init", args)) => command_init(
+            &config_path,
+            args.get_one::<String>("login").cloned(),
+            args.get_flag("password-stdin"),
+            args.get_flag("force"),
+            args.get_flag("no-login"),
+        ),
+        Some(("login", _)) => command_login(&config_path),
+        Some(("servers", args)) => command_servers(
+            &config_path,
+            args.get_one::<String>("country").cloned(),
+            args.get_one::<String>("search").cloned(),
+            args.get_one::<usize>("limit").copied(),
+            args.get_flag("refresh"),
+        ),
+        Some(("connect", args)) => {
+            let keep_lan = args.get_flag("keep-lan");
+            let kill_switch = args.get_flag("kill-switch");
+            if let Some(path) = args.get_one::<PathBuf>("profile") {
+                command_connect_profile(&client, path, keep_lan, kill_switch)
             } else {
                 command_connect(
-                    &cli.config,
+                    &config_path,
                     &client,
-                    &server.expect("serveur requis sans --profile"),
-                    key,
-                    port,
+                    args.get_one::<String>("target").cloned(),
+                    args.get_one::<String>("key").cloned(),
+                    args.get_one::<u16>("port").copied(),
                     keep_lan,
                     kill_switch,
-                )?;
+                )
             }
         }
-        Command::Disconnect => println!("{}", client.remove()?),
-        Command::Status => command_status(&client)?,
-        Command::Validate { profile: path } => {
-            let profile = profile::read_file(&path)?;
-            println!("Profil valide : {}", profile.summary());
+        Some(("disconnect", _)) => {
+            let message = client.remove()?;
+            println!("{}", eddie_rs::i18n::tr(&message));
+            Ok(())
         }
-        Command::Completions { shell } => command_completions(shell)?,
+        Some(("status", _)) => command_status(&client),
+        Some(("validate", args)) => {
+            let path = args.get_one::<PathBuf>("profile").expect("required");
+            let profile = profile::read_file(path)?;
+            println!("{}", trf!("Valid profile: {0}", profile.summary()));
+            Ok(())
+        }
+        Some(("profiles", args)) => command_profiles(&config_path, args),
+        Some(("account", _)) => command_account(&config_path),
+        Some(("completions", args)) => command_completions(args),
+        _ => unreachable!("subcommand_required is set"),
     }
-    Ok(())
 }
 
-fn command_completions(shell: clap_complete::Shell) -> Result<()> {
-    let mut command = Cli::command();
+fn command_completions(matches: &ArgMatches) -> Result<()> {
+    let shell = *matches
+        .get_one::<clap_complete::Shell>("shell")
+        .expect("required shell");
     // Generate into a buffer first: writing directly to stdout makes
-    // clap_complete panic on a closed pipe (e.g. « completions bash | head »).
+    // clap_complete panic on a closed pipe (e.g. "completions bash | head").
+    let mut command = build_cli();
     let mut buffer = Vec::new();
     clap_complete::generate(shell, &mut command, "eddie-rs", &mut buffer);
-    let mut stdout = std::io::stdout().lock();
-    match stdout.write_all(&buffer).and_then(|_| stdout.flush()) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        Err(error) => Err(error.into()),
+
+    if !matches.get_flag("install") {
+        let mut stdout = std::io::stdout().lock();
+        return match stdout.write_all(&buffer).and_then(|_| stdout.flush()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            Err(error) => Err(error.into()),
+        };
     }
+
+    let scope = if matches.get_flag("user") {
+        Scope::User
+    } else {
+        Scope::System
+    };
+    if scope == Scope::System && unsafe { libc::geteuid() } != 0 {
+        // Single-command installation: re-exec the same command through sudo.
+        eprintln!(
+            "{}",
+            tr!("Root privileges required; re-running with sudo...")
+        );
+        let status = std::process::Command::new("sudo")
+            .arg(std::env::current_exe()?)
+            .args(std::env::args_os().skip(1))
+            .status()?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(Error::Config(
+                tr!("elevation through sudo failed").into_owned(),
+            ))
+        };
+    }
+    let report = completions::install(shell, scope, &buffer, &completions::Env::detect())?;
+    println!(
+        "{}",
+        trf!(
+            "{0} completion installed: {1}",
+            completions::shell_name(shell),
+            report.path.display()
+        )
+    );
+    if let Some(note) = &report.note {
+        println!("{}", trf!("Note: {0}", note));
+    }
+    Ok(())
 }
 
 fn command_init(
@@ -209,8 +377,8 @@ fn command_init(
 ) -> Result<()> {
     let config = load_config(config_path)?;
     if std::fs::symlink_metadata(&config.credentials_file).is_ok() && !force {
-        return Err(Error::Config(format!(
-            "{} existe déjà ; utilisez --force pour le remplacer",
+        return Err(Error::Config(trf!(
+            "{0} already exists; use --force to replace it",
             config.credentials_file.display()
         )));
     }
@@ -219,10 +387,10 @@ fn command_init(
         None => {
             if password_stdin {
                 return Err(Error::Config(
-                    "--login est requis lorsque --password-stdin est utilisé".into(),
+                    tr!("--login is required when --password-stdin is used").into_owned(),
                 ));
             }
-            print!("Login AirVPN : ");
+            print!("{}", tr!("AirVPN login: "));
             std::io::stdout().flush()?;
             let mut line = String::new();
             std::io::stdin().read_line(&mut line)?;
@@ -235,12 +403,15 @@ fn command_init(
         Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_string())
     } else {
         // Hidden prompt on the TTY: the password is never echoed nor logged.
-        Zeroizing::new(rpassword::prompt_password("Mot de passe AirVPN : ")?)
+        Zeroizing::new(rpassword::prompt_password(tr!("AirVPN password: "))?)
     };
     airvpn::write_credentials(&config.credentials_file, &login, password.as_str())?;
     println!(
-        "Identifiants écrits dans {} (mode 0600).",
-        config.credentials_file.display()
+        "{}",
+        trf!(
+            "Credentials written to {0} (mode 0600).",
+            config.credentials_file.display()
+        )
     );
     if !no_login {
         command_login(config_path)?;
@@ -272,19 +443,30 @@ fn now_unix() -> i64 {
 fn warn_if_stale(manifest: &Manifest) {
     if manifest.is_stale(now_unix()) {
         eprintln!(
-            "Avertissement : le manifest en cache est périmé (next_update dépassé) ; \
-             rechargez avec « eddie-rs login »."
+            "{}",
+            tr!("Warning: the cached manifest is stale (next_update exceeded); reload with 'eddie-rs login'.")
         );
     }
 }
 
 fn load_cached_manifest(cache: &Cache) -> Result<Manifest> {
     let xml = cache.load_manifest().map_err(|error| {
-        Error::Config(format!(
-            "manifest en cache illisible ({error}) ; lancez d’abord « eddie-rs login »"
+        Error::Config(trf!(
+            "cached manifest unreadable ({0}); run 'eddie-rs login' first",
+            error
         ))
     })?;
     airvpn::parse_manifest(&xml)
+}
+
+fn load_cached_user(cache: &Cache) -> Result<UserData> {
+    let xml = cache.load_user().map_err(|error| {
+        Error::Config(trf!(
+            "cached user keys unreadable ({0}); run 'eddie-rs login' first",
+            error
+        ))
+    })?;
+    airvpn::parse_user(&xml)
 }
 
 /// Fetches the manifest without saving anything: the caller decides the write
@@ -322,22 +504,28 @@ fn command_login(config_path: &Option<PathBuf>) -> Result<()> {
     let user = airvpn::parse_user(&user_xml)?;
     if user.login != credentials.login.as_str() {
         return Err(Error::AirVpn(
-            "le login renvoyé par AirVPN ne correspond pas aux identifiants configurés".into(),
+            tr!("the login returned by AirVPN does not match the configured credentials")
+                .into_owned(),
         ));
     }
     // The user node is written first, the manifest last.
     cache.save_user(&user_xml)?;
     cache.save_manifest(&manifest_xml)?;
+    tracing::info!(
+        servers = manifest.servers.len(),
+        keys = user.keys.len(),
+        "authentication succeeded, cache updated"
+    );
 
     let mut table = Table::new();
     table.load_preset(UTF8_FULL);
     table.set_header(vec![
-        Cell::new("Authentification").fg(Color::Green),
-        Cell::new("Clés WireGuard"),
-        Cell::new("Manifest"),
+        Cell::new(tr!("Authentication").into_owned()).fg(Color::Green),
+        Cell::new(tr!("WireGuard keys").into_owned()),
+        Cell::new(tr!("Manifest").into_owned()),
     ]);
     table.add_row(vec![
-        Cell::new(format!("OK pour « {} »", user.login)),
+        Cell::new(trf!("OK for '{0}'", user.login)),
         Cell::new(
             user.keys
                 .iter()
@@ -345,15 +533,18 @@ fn command_login(config_path: &Option<PathBuf>) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(", "),
         ),
-        Cell::new(format!(
-            "{} serveurs, {} modes WireGuard UDP",
+        Cell::new(trf!(
+            "{0} servers, {1} WireGuard UDP modes",
             manifest.servers.len(),
             manifest.wireguard_modes().len()
         )),
     ]);
     println!("{table}");
     if manifest.requires_reauth(user.ts) {
-        println!("Attention : le serveur demande une réauthentification (force_reauth_ts).");
+        println!(
+            "{}",
+            tr!("Warning: the server requests re-authentication (force_reauth_ts).")
+        );
     }
     Ok(())
 }
@@ -372,9 +563,10 @@ fn command_servers(
         let client = AirVpnClient::new(HttpTransport::default(), config.clone())?;
         let (_xml, manifest) = fetch_manifest(&client, &config, &cache, &credentials)?;
         // A refreshed manifest is displayed but never persisted alone: only
-        // « login » writes the cache, as a pair.
+        // "login" writes the cache, as a pair.
         eprintln!(
-            "Manifest rechargé pour affichage uniquement ; utilisez « eddie-rs login » pour mettre à jour le cache."
+            "{}",
+            tr!("Manifest reloaded for display only; use 'eddie-rs login' to update the cache.")
         );
         manifest
     } else {
@@ -386,7 +578,7 @@ fn command_servers(
     let modes = manifest.wireguard_modes();
     if modes.is_empty() {
         return Err(Error::AirVpn(
-            "aucun mode WireGuard UDP dans le manifest".into(),
+            tr!("no WireGuard UDP mode in the manifest").into_owned(),
         ));
     }
     let ports = modes
@@ -403,11 +595,11 @@ fn command_servers(
     let mut table = Table::new();
     table.load_preset(UTF8_FULL);
     table.set_header(vec![
-        Cell::new("Serveur"),
-        Cell::new("Pays"),
-        Cell::new("Ville"),
-        Cell::new("IP d’entrée"),
-        Cell::new("État"),
+        Cell::new(tr!("Server").into_owned()),
+        Cell::new(tr!("Country").into_owned()),
+        Cell::new(tr!("City").into_owned()),
+        Cell::new(tr!("Entry IP").into_owned()),
+        Cell::new(tr!("State").into_owned()),
     ]);
 
     for server in &manifest.servers {
@@ -429,7 +621,7 @@ fn command_servers(
         shown += 1;
 
         let entry = if server.entry_error.is_some() {
-            Cell::new("invalide").fg(Color::Red)
+            Cell::new(tr!("invalid").into_owned()).fg(Color::Red)
         } else {
             match server.ips_entry.first() {
                 Some(ip) => {
@@ -440,15 +632,15 @@ fn command_servers(
                         ip.to_string()
                     })
                 }
-                None => Cell::new("aucune").fg(Color::Yellow),
+                None => Cell::new(tr!("none").into_owned()).fg(Color::Yellow),
             }
         };
         let state = if !server.warning_closed.is_empty() {
-            Cell::new("indisponible").fg(Color::Red)
+            Cell::new(tr!("unavailable").into_owned()).fg(Color::Red)
         } else if server.entry_error.is_some() {
-            Cell::new("entrée invalide").fg(Color::Red)
+            Cell::new(tr!("invalid entry").into_owned()).fg(Color::Red)
         } else {
-            Cell::new("disponible").fg(Color::Green)
+            Cell::new(tr!("available").into_owned()).fg(Color::Green)
         };
         table.add_row(vec![
             Cell::new(&server.name),
@@ -459,41 +651,34 @@ fn command_servers(
         ]);
     }
 
-    println!("Ports WireGuard UDP : {ports}");
+    println!("{}: {ports}", tr!("WireGuard UDP ports"));
     println!("{table}");
     println!(
-        "{shown} serveur(s) affiché(s) sur {matched} correspondant aux filtres ({} au total). \
-         Filtres : --country <code>, --search <texte>, --limit <n>.",
-        manifest.servers.len()
+        "{}",
+        trf!(
+            "{0} server(s) shown out of {1} matching the filters ({2} total). Filters: --country <code>, --search <text>, --limit <n>.",
+            shown,
+            matched,
+            manifest.servers.len()
+        )
     );
     Ok(())
 }
 
-fn command_connect(
-    config_path: &Option<PathBuf>,
-    helper: &Client,
-    server: &str,
-    key: Option<String>,
-    port: Option<u16>,
-    keep_lan: bool,
-    kill_switch: bool,
-) -> Result<()> {
+/// Everything needed to establish an AirVPN connection, loaded and verified
+/// once (cache freshness, account binding, credentials).
+struct ConnectContext {
+    config: Config,
+    manifest: Manifest,
+    user: UserData,
+    credentials: Option<Credentials>,
+}
+
+fn load_connect_context(config_path: &Option<PathBuf>) -> Result<ConnectContext> {
     let config = load_config(config_path)?;
     let cache = Cache::new(&config.cache_dir);
     let manifest = load_cached_manifest(&cache)?;
-    let user_xml = cache.load_user().map_err(|error| {
-        Error::Config(format!(
-            "clés utilisateur en cache illisibles ({error}) ; lancez d’abord « eddie-rs login »"
-        ))
-    })?;
-    let user = airvpn::parse_user(&user_xml)?;
-    let options = ConnectOptions {
-        key_name: key.as_deref().or(config.key.as_deref()),
-        port,
-        ip_layer: config.entry_ip_layer,
-        mtu: config.mtu,
-    };
-    let profile = airvpn::build_profile(&manifest, &user, server, &options)?;
+    let user = load_cached_user(&cache)?;
 
     // Account binding: verified whenever credentials are readable, including
     // with skip_connect_check (which only disables the network call).
@@ -504,7 +689,11 @@ fn command_connect(
                 return Err(error);
             }
             eprintln!(
-                "Avertissement : identifiants illisibles ({error}) ; identité du cache non vérifiée."
+                "{}",
+                trf!(
+                    "Warning: credentials unreadable ({0}); cached identity not verified.",
+                    error
+                )
             );
             None
         }
@@ -512,8 +701,8 @@ fn command_connect(
     if let Some(credentials) = &credentials {
         if user.login != credentials.login.as_str() {
             return Err(Error::AirVpn(
-                "le cache de clés appartient à un autre compte ; relancez « eddie-rs login »"
-                    .into(),
+                tr!("the cached keys belong to another account; run 'eddie-rs login' again")
+                    .into_owned(),
             ));
         }
     }
@@ -522,49 +711,160 @@ fn command_connect(
     // connection; only the explicit skip mode allows an old cache offline.
     if manifest.is_stale(now_unix()) {
         if config.skip_connect_check {
-            eprintln!("Avertissement : le manifest en cache est périmé (next_update dépassé).");
+            eprintln!(
+                "{}",
+                tr!("Warning: the cached manifest is stale (next_update exceeded).")
+            );
         } else {
             return Err(Error::AirVpn(
-                "le manifest en cache est périmé (next_update dépassé) ; rechargez avec « eddie-rs login »".into(),
+                tr!("the cached manifest is stale (next_update exceeded); reload with 'eddie-rs login'").into_owned(),
             ));
         }
     }
+    Ok(ConnectContext {
+        config,
+        manifest,
+        user,
+        credentials,
+    })
+}
+
+/// Resolves the key for automatic selection: explicit flag, configured
+/// default, or the only existing key.
+fn resolve_auto_key(ctx: &ConnectContext, key: Option<&str>) -> Result<String> {
+    if let Some(key) = key.or(ctx.config.key.as_deref()) {
+        return Ok(key.to_string());
+    }
+    if ctx.user.keys.len() == 1 {
+        return Ok(ctx.user.keys[0].name.clone());
+    }
+    Err(Error::Config(
+        tr!("no default WireGuard key; set one with 'eddie-rs profiles default <name>' or pass --key").into_owned(),
+    ))
+}
+
+fn select_auto(
+    ctx: &ConnectContext,
+    country: Option<&str>,
+    key: Option<&str>,
+) -> Result<Selection> {
+    let key = resolve_auto_key(ctx, key)?;
+    tracing::info!(%key, ?country, "starting automatic server selection");
+    let selection = selector::select_best(&ctx.manifest, country, &selector::PingProber)?;
+    Ok(selection)
+}
+
+fn print_selection(selection: &Selection) {
+    match selection.reason {
+        SelectionReason::Latency => println!(
+            "{}",
+            trf!(
+                "Selected server {0} ({1}, {2}) - measured RTT {3} ms.",
+                selection.server,
+                selection.country_code,
+                selection.location,
+                format!("{:.1}", selection.latency_ms.unwrap_or(0.0))
+            )
+        ),
+        SelectionReason::Load => println!(
+            "{}",
+            trf!(
+                "Selected server {0} ({1}, {2}) - load-based choice (latency probing unavailable).",
+                selection.server,
+                selection.country_code,
+                selection.location
+            )
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn command_connect(
+    config_path: &Option<PathBuf>,
+    helper: &Client,
+    target: Option<String>,
+    key: Option<String>,
+    port: Option<u16>,
+    keep_lan: bool,
+    kill_switch: bool,
+) -> Result<()> {
+    let ctx = load_connect_context(config_path)?;
+
+    // Resolve the target: exact server name, 2-letter country code for the
+    // fastest server in that country, or no target for the fastest overall.
+    let server_name = match target.as_deref() {
+        Some(name) if ctx.manifest.server(name).is_some() => name.to_string(),
+        Some(code) if code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic()) => {
+            let selection = select_auto(&ctx, Some(code), key.as_deref())?;
+            print_selection(&selection);
+            selection.server.clone()
+        }
+        Some(name) => {
+            return Err(Error::AirVpn(trf!(
+                "unknown server '{0}'; list servers with 'eddie-rs servers'",
+                name
+            )))
+        }
+        None => {
+            let selection = select_auto(&ctx, None, key.as_deref())?;
+            print_selection(&selection);
+            selection.server.clone()
+        }
+    };
 
     // AirVPN authorization (act=connect). Unlike Eddie, the default is
     // fail-closed: network errors or unexpected answers block the connection.
-    if config.skip_connect_check {
+    if ctx.config.skip_connect_check {
         eprintln!(
-            "Avertissement : skip_connect_check = true, l’autorisation AirVPN n’est pas vérifiée."
+            "{}",
+            tr!("Warning: skip_connect_check = true, AirVPN authorization is not verified.")
         );
     } else {
-        let credentials = credentials.expect("identifiants lus sans erreur ci-dessus");
-        let client = AirVpnClient::new(HttpTransport::default(), config.clone())?;
-        match client.authorize_connect(&credentials, server) {
+        let credentials = ctx
+            .credentials
+            .as_ref()
+            .expect("credentials read without error above");
+        let client = AirVpnClient::new(HttpTransport::default(), ctx.config.clone())?;
+        match client.authorize_connect(credentials, &server_name) {
             Ok(ConnectAuthorization::Granted) => {}
             Ok(ConnectAuthorization::Denied { message, action }) => {
-                return Err(Error::AirVpn(format!(
-                    "connexion refusée par AirVPN : {message} (action demandée : {})",
-                    action.unwrap_or_else(|| "réessayer".into())
+                return Err(Error::AirVpn(trf!(
+                    "connection refused by AirVPN: {0} (requested action: {1})",
+                    message,
+                    action.unwrap_or_else(|| tr!("retry").into_owned())
                 )))
             }
             Err(error) => {
-                return Err(Error::AirVpn(format!(
-                    "vérification act=connect impossible ({error}) ; connexion bloquée par sécurité. \
-                     Pour outrepasser explicitement, définissez skip_connect_check = true dans la configuration."
+                return Err(Error::AirVpn(trf!(
+                    "act=connect verification impossible ({0}); connection blocked for safety. To explicitly bypass, set skip_connect_check = true in the configuration.",
+                    error
                 )))
             }
         }
     }
 
-    println!("Profil généré : {}", profile.summary());
+    let options = ConnectOptions {
+        key_name: key.as_deref().or(ctx.config.key.as_deref()),
+        port,
+        ip_layer: ctx.config.entry_ip_layer,
+        mtu: ctx.config.mtu,
+    };
+    let profile = airvpn::build_profile(&ctx.manifest, &ctx.user, &server_name, &options)?;
+    tracing::info!(server = %server_name, "profile generated, applying through helper");
+
+    println!("{}", trf!("Generated profile: {0}", profile.summary()));
     let message = helper.apply(profile, kill_switch, keep_lan)?;
-    println!("{message}");
+    println!("{}", eddie_rs::i18n::tr(&message));
     if keep_lan {
-        println!("LAN préservé : les sous-réseaux directement connectés restent hors tunnel.");
+        println!(
+            "{}",
+            tr!("LAN preserved: directly connected subnets remain outside the tunnel.")
+        );
     }
     if kill_switch {
         println!(
-            "Network Lock actif : sortie hors tunnel bloquée sauf loopback, endpoint et LAN préservé."
+            "{}",
+            tr!("Network Lock active: traffic outside the tunnel is blocked except loopback, endpoint and preserved LAN.")
         );
     }
     Ok(())
@@ -578,13 +878,17 @@ fn command_connect_profile(
 ) -> Result<()> {
     let profile = profile::read_file(path)?;
     let message = helper.apply(profile, kill_switch, keep_lan)?;
-    println!("{message}");
+    println!("{}", eddie_rs::i18n::tr(&message));
     if keep_lan {
-        println!("LAN préservé : les sous-réseaux directement connectés restent hors tunnel.");
+        println!(
+            "{}",
+            tr!("LAN preserved: directly connected subnets remain outside the tunnel.")
+        );
     }
     if kill_switch {
         println!(
-            "Network Lock actif : sortie hors tunnel bloquée sauf loopback, endpoint et LAN préservé."
+            "{}",
+            tr!("Network Lock active: traffic outside the tunnel is blocked except loopback, endpoint and preserved LAN.")
         );
     }
     Ok(())
@@ -593,37 +897,160 @@ fn command_connect_profile(
 fn command_status(client: &Client) -> Result<()> {
     let status = client.status()?;
     let (state, color) = if status.degraded {
-        ("Dégradé", Color::Red)
+        (tr!("Degraded").into_owned(), Color::Red)
     } else if status.handshake_recent {
-        ("Connecté (handshake récent)", Color::Green)
+        (
+            tr!("Connected (recent handshake)").into_owned(),
+            Color::Green,
+        )
     } else if status.interface_present {
-        ("Interface présente, en attente de handshake", Color::Yellow)
+        (
+            tr!("Interface present, waiting for handshake").into_owned(),
+            Color::Yellow,
+        )
     } else {
-        ("Déconnecté", Color::DarkGrey)
+        (tr!("Disconnected").into_owned(), Color::DarkGrey)
     };
 
     let mut table = Table::new();
     table.load_preset(UTF8_FULL);
-    table.add_row(vec![Cell::new("État"), Cell::new(state).fg(color)]);
     table.add_row(vec![
-        Cell::new("Interface"),
+        Cell::new(tr!("State").into_owned()),
+        Cell::new(state).fg(color),
+    ]);
+    table.add_row(vec![
+        Cell::new(tr!("Interface").into_owned()),
         Cell::new(if status.interface_present {
-            format!("{} présente", eddie_rs::INTERFACE_NAME)
+            trf!("{0} present", eddie_rs::INTERFACE_NAME)
         } else {
-            "absente".to_string()
+            tr!("absent").into_owned()
         }),
     ]);
     table.add_row(vec![
-        Cell::new("Handshake"),
+        Cell::new(tr!("Handshake").into_owned()),
         Cell::new(if status.handshake_recent {
-            "récent"
+            tr!("recent").into_owned()
         } else {
-            "aucun handshake reçu"
+            tr!("no handshake received").into_owned()
         }),
     ]);
     if let Some(detail) = status.detail {
-        table.add_row(vec![Cell::new("Détail"), Cell::new(detail)]);
+        table.add_row(vec![
+            Cell::new(tr!("Detail").into_owned()),
+            Cell::new(detail),
+        ]);
     }
     println!("{table}");
+    Ok(())
+}
+
+fn command_profiles(config_path: &Option<PathBuf>, matches: &ArgMatches) -> Result<()> {
+    match matches.subcommand() {
+        Some(("default", args)) => {
+            let config = load_config(config_path)?;
+            let path = config_path.clone().unwrap_or_else(default_config_path);
+            if args.get_flag("clear") {
+                airvpn::set_default_key(&path, None)?;
+                println!("{}", tr!("Default WireGuard key removed."));
+                return Ok(());
+            }
+            let name = args.get_one::<String>("name").expect("required name");
+            let cache = Cache::new(&config.cache_dir);
+            let user = load_cached_user(&cache)?;
+            if !user.keys.iter().any(|key| &key.name == name) {
+                return Err(Error::Config(trf!(
+                    "no WireGuard key named '{0}' on this account; run 'eddie-rs profiles' to list them",
+                    name
+                )));
+            }
+            airvpn::set_default_key(&path, Some(name))?;
+            tracing::info!(%name, "default WireGuard key updated");
+            println!("{}", trf!("Default WireGuard key set to '{0}'.", name));
+            Ok(())
+        }
+        _ => {
+            let config = load_config(config_path)?;
+            let cache = Cache::new(&config.cache_dir);
+            let user = load_cached_user(&cache)?;
+            print_keys_table(&user, config.key.as_deref());
+            println!(
+                "{}",
+                tr!("Set the default with 'eddie-rs profiles default <name>'; clear it with 'eddie-rs profiles default --clear'.")
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Prints the WireGuard keys table. Private and preshared keys are never
+/// displayed.
+fn print_keys_table(user: &UserData, default_key: Option<&str>) {
+    let mut table = Table::new();
+    table.load_preset(UTF8_FULL);
+    table.set_header(vec![
+        Cell::new(tr!("Name").into_owned()),
+        Cell::new(tr!("Default").into_owned()),
+        Cell::new(tr!("IPv4").into_owned()),
+        Cell::new(tr!("IPv6").into_owned()),
+        Cell::new(tr!("DNS").into_owned()),
+    ]);
+    for key in &user.keys {
+        let default = if default_key == Some(key.name.as_str()) {
+            Cell::new(tr!("yes").into_owned()).fg(Color::Green)
+        } else {
+            Cell::new("")
+        };
+        let dns = [key.dns_ipv4.as_ref(), key.dns_ipv6.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|value| value.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        table.add_row(vec![
+            Cell::new(&key.name),
+            default,
+            Cell::new(key.ipv4.as_deref().unwrap_or("-")),
+            Cell::new(key.ipv6.as_deref().unwrap_or("-")),
+            Cell::new(dns),
+        ]);
+    }
+    println!("{table}");
+}
+
+fn command_account(config_path: &Option<PathBuf>) -> Result<()> {
+    let config = load_config(config_path)?;
+    let cache = Cache::new(&config.cache_dir);
+    let user = load_cached_user(&cache)?;
+
+    let mut table = Table::new();
+    table.load_preset(UTF8_FULL);
+    table.add_row(vec![
+        Cell::new(tr!("Login").into_owned()),
+        Cell::new(&user.login),
+    ]);
+    table.add_row(vec![
+        Cell::new(tr!("Subscription expiration").into_owned()),
+        Cell::new(
+            user.expirationdate
+                .as_deref()
+                .map(str::to_string)
+                .unwrap_or_else(|| tr!("unknown").into_owned()),
+        ),
+    ]);
+    table.add_row(vec![
+        Cell::new(tr!("Last authentication (Unix time)").into_owned()),
+        Cell::new(user.ts.to_string()),
+    ]);
+    table.add_row(vec![
+        Cell::new(tr!("WireGuard keys").into_owned()),
+        Cell::new(user.keys.len().to_string()),
+    ]);
+    println!("{table}");
+    println!();
+    print_keys_table(&user, config.key.as_deref());
+    println!(
+        "{}",
+        tr!("The AirVPN API is read-only: account data cannot be modified remotely. Use 'eddie-rs profiles default <name>' to change the local default key.")
+    );
     Ok(())
 }

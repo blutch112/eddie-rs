@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.93"
 license = "GPL-3.0-or-later"
-description = "Client VPN Linux en Rust, réécriture défensive inspirée d'Eddie"
+description = "Defensive WireGuard client for Linux, focused on AirVPN"
 publish = false
 
 [lib]
@@ -36,8 +36,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = "0.3"
 tempfile = "3"
-thiserror = "2"
 toml = "0.8"
+toml_edit = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }

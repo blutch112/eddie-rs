@@ -25,6 +25,7 @@ use rsa::{BigUint, Pkcs1v15Encrypt, RsaPublicKey};
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
+use crate::tr;
 
 pub const SESSION_KEY_BYTES: usize = 32;
 pub const SESSION_IV_BYTES: usize = 16;
@@ -96,7 +97,7 @@ fn encode_assoc_bytes(params: &[(&str, &[u8])]) -> Zeroizing<Vec<u8>> {
 /// Decodes the `base64(key):base64(value)\n` format (used by the test mock).
 pub fn decode_assoc(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     let text = std::str::from_utf8(data)
-        .map_err(|_| Error::AirVpn("paramètres encodés non UTF-8".into()))?;
+        .map_err(|_| Error::AirVpn(tr!("encoded parameters are not UTF-8").into_owned()))?;
     let mut output = Vec::new();
     for line in text.lines() {
         if line.is_empty() {
@@ -104,15 +105,15 @@ pub fn decode_assoc(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         }
         let (key, value) = line
             .split_once(':')
-            .ok_or_else(|| Error::AirVpn("ligne de paramètres mal formée".into()))?;
+            .ok_or_else(|| Error::AirVpn(tr!("malformed parameter line").into_owned()))?;
         let key = BASE64
             .decode(key)
-            .map_err(|_| Error::AirVpn("clé de paramètre Base64 invalide".into()))?;
+            .map_err(|_| Error::AirVpn(tr!("invalid Base64 parameter key").into_owned()))?;
         let value = BASE64
             .decode(value)
-            .map_err(|_| Error::AirVpn("valeur de paramètre Base64 invalide".into()))?;
+            .map_err(|_| Error::AirVpn(tr!("invalid Base64 parameter value").into_owned()))?;
         let key = String::from_utf8(key)
-            .map_err(|_| Error::AirVpn("nom de paramètre non UTF-8".into()))?;
+            .map_err(|_| Error::AirVpn(tr!("parameter name is not UTF-8").into_owned()))?;
         output.push((key, value));
     }
     Ok(output)
@@ -123,7 +124,7 @@ pub fn wrap_session(public_key: &RsaPublicKey, session: &SessionKey) -> Result<Z
     let plain = encode_assoc_bytes(&[("key", &session.key[..]), ("iv", &session.iv[..])]);
     let encrypted = public_key
         .encrypt(&mut OsRng, Pkcs1v15Encrypt, &plain)
-        .map_err(|_| Error::AirVpn("échec de l’enveloppe RSA de la clé de session".into()))?;
+        .map_err(|_| Error::AirVpn(tr!("failed to wrap the session key with RSA").into_owned()))?;
     Ok(Zeroizing::new(encrypted))
 }
 
@@ -142,14 +143,16 @@ pub fn encrypt_raw(session: &SessionKey, plaintext: &[u8]) -> Zeroizing<Vec<u8>>
 /// Decrypts an AES-256-CBC response and verifies the PKCS#7 padding.
 pub fn decrypt_response(session: &SessionKey, ciphertext: &[u8]) -> Result<Zeroizing<String>> {
     if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(BLOCK_BYTES) {
-        return Err(Error::AirVpn("réponse chiffrée de taille invalide".into()));
+        return Err(Error::AirVpn(
+            tr!("encrypted response has invalid size").into_owned(),
+        ));
     }
     let padded = cbc_decrypt_blocks(session, ciphertext)?;
     let plain = pkcs7_unpad(&padded)?;
     // UTF-8 validation by borrowing: on error, only the
     // Zeroizing copy is destroyed (zeroized), without duplicating the plaintext.
     let text = std::str::from_utf8(&plain)
-        .map_err(|_| Error::AirVpn("réponse déchiffrée non UTF-8".into()))?
+        .map_err(|_| Error::AirVpn(tr!("decrypted response is not UTF-8").into_owned()))?
         .to_owned();
     Ok(Zeroizing::new(text))
 }
@@ -157,16 +160,16 @@ pub fn decrypt_response(session: &SessionKey, ciphertext: &[u8]) -> Result<Zeroi
 fn cbc_encrypt_blocks(session: &SessionKey, data: &[u8]) -> Vec<u8> {
     debug_assert_eq!(data.len() % BLOCK_BYTES, 0);
     let encryptor = cbc::Encryptor::<Aes256>::new_from_slices(&session.key[..], &session.iv[..])
-        .expect("clé AES-256 et IV de 16 octets");
+        .expect("AES-256 key and 16-byte IV");
     encryptor.encrypt_padded_vec_mut::<NoPadding>(data)
 }
 
 fn cbc_decrypt_blocks(session: &SessionKey, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let decryptor = cbc::Decryptor::<Aes256>::new_from_slices(&session.key[..], &session.iv[..])
-        .expect("clé AES-256 et IV de 16 octets");
+        .expect("AES-256 key and 16-byte IV");
     let plain = decryptor
         .decrypt_padded_vec_mut::<NoPadding>(data)
-        .map_err(|_| Error::AirVpn("échec du déchiffrement de la réponse".into()))?;
+        .map_err(|_| Error::AirVpn(tr!("failed to decrypt the response").into_owned()))?;
     Ok(Zeroizing::new(plain))
 }
 
@@ -180,11 +183,11 @@ fn pkcs7_pad(data: &[u8]) -> Zeroizing<Vec<u8>> {
 
 fn pkcs7_unpad(padded: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let Some(&last) = padded.last() else {
-        return Err(Error::AirVpn("réponse chiffrée vide".into()));
+        return Err(Error::AirVpn(tr!("empty encrypted response").into_owned()));
     };
     let padding = last as usize;
     if padding == 0 || padding > BLOCK_BYTES || padding > padded.len() {
-        return Err(Error::AirVpn("padding de la réponse invalide".into()));
+        return Err(Error::AirVpn(tr!("invalid response padding").into_owned()));
     }
     // Comparison without early exit on the first differing byte.
     let mut mismatch = 0_u8;
@@ -192,7 +195,7 @@ fn pkcs7_unpad(padded: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         mismatch |= byte ^ last;
     }
     if mismatch != 0 {
-        return Err(Error::AirVpn("padding de la réponse invalide".into()));
+        return Err(Error::AirVpn(tr!("invalid response padding").into_owned()));
     }
     Ok(Zeroizing::new(padded[..padded.len() - padding].to_vec()))
 }
@@ -202,22 +205,21 @@ fn pkcs7_unpad(padded: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
 pub fn public_key_from_base64(modulus_b64: &str, exponent_b64: &str) -> Result<RsaPublicKey> {
     let modulus = BASE64
         .decode(modulus_b64)
-        .map_err(|_| Error::Config("module RSA Base64 invalide".into()))?;
+        .map_err(|_| Error::Config(tr!("invalid Base64 RSA modulus").into_owned()))?;
     let exponent = BASE64
         .decode(exponent_b64)
-        .map_err(|_| Error::Config("exposant RSA Base64 invalide".into()))?;
+        .map_err(|_| Error::Config(tr!("invalid Base64 RSA exponent").into_owned()))?;
     if BigUint::from_bytes_be(&modulus).bits() != 4096 {
         return Err(Error::Config(
-            "le module RSA doit faire exactement 4096 bits (un simple padding de \
-             512 octets ne suffit pas)"
-                .into(),
+            tr!("the RSA modulus must be exactly 4096 bits (simple padding to 512 bytes is not enough)")
+                .into_owned(),
         ));
     }
     RsaPublicKey::new(
         BigUint::from_bytes_be(&modulus),
         BigUint::from_bytes_be(&exponent),
     )
-    .map_err(|_| Error::Config("clé publique RSA invalide".into()))
+    .map_err(|_| Error::Config(tr!("invalid RSA public key").into_owned()))
 }
 
 /// Pinned AirVPN public key, used by default for all requests.
@@ -235,7 +237,7 @@ pub(crate) mod tests {
     /// RSA-4096 key shared by the binary's tests (expensive generation).
     pub(crate) fn test_private_key() -> &'static RsaPrivateKey {
         static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-        KEY.get_or_init(|| RsaPrivateKey::new(&mut OsRng, 4096).expect("clé RSA de test"))
+        KEY.get_or_init(|| RsaPrivateKey::new(&mut OsRng, 4096).expect("test RSA key"))
     }
 
     fn hex(data: &[u8]) -> String {
@@ -264,7 +266,7 @@ pub(crate) mod tests {
             BASE64.encode("foo")
         );
         assert_eq!(encoded.as_slice(), expected.as_bytes());
-        let decoded = decode_assoc(&encoded).expect("décodage");
+        let decoded = decode_assoc(&encoded).expect("decoding");
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0].0, "act");
         assert_eq!(decoded[0].1, b"user");
@@ -278,15 +280,15 @@ pub(crate) mod tests {
         let key: [u8; 32] =
             unhex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")
                 .try_into()
-                .expect("32 octets");
+                .expect("32 bytes");
         let iv: [u8; 16] = unhex("000102030405060708090a0b0c0d0e0f")
             .try_into()
-            .expect("16 octets");
+            .expect("16 bytes");
         let session = SessionKey::from_raw(key, iv);
         let plain = unhex("6bc1bee22e409f96e93d7e117393172a");
         let encrypted = cbc_encrypt_blocks(&session, &plain);
         assert_eq!(hex(&encrypted), "f58c4c04d6e5f1ba779eabfb5f7bfbd6");
-        let decrypted = cbc_decrypt_blocks(&session, &encrypted).expect("déchiffrement");
+        let decrypted = cbc_decrypt_blocks(&session, &encrypted).expect("decryption");
         assert_eq!(decrypted.as_slice(), plain.as_slice());
     }
 
@@ -296,7 +298,7 @@ pub(crate) mod tests {
             let data: Vec<u8> = (0..size).map(|index| index as u8).collect();
             let padded = pkcs7_pad(&data);
             assert!(padded.len().is_multiple_of(BLOCK_BYTES));
-            let unpadded = pkcs7_unpad(&padded).expect("padding valide");
+            let unpadded = pkcs7_unpad(&padded).expect("valid padding");
             assert_eq!(unpadded.as_slice(), data.as_slice());
         }
         let mut invalid = pkcs7_pad(b"abc").to_vec();
@@ -314,11 +316,11 @@ pub(crate) mod tests {
         let private = test_private_key();
         let public = RsaPublicKey::from(private);
         let session = SessionKey::generate();
-        let wrapped = wrap_session(&public, &session).expect("enveloppe");
+        let wrapped = wrap_session(&public, &session).expect("envelope");
         let plain = private
             .decrypt(Pkcs1v15Encrypt, &wrapped)
-            .expect("ouverture RSA");
-        let params = decode_assoc(&plain).expect("paramètres de session");
+            .expect("RSA unwrap");
+        let params = decode_assoc(&plain).expect("session parameters");
         assert_eq!(params.len(), 2);
         assert_eq!(params[0].0, "key");
         assert_eq!(params[0].1.as_slice(), &session.key()[..]);
@@ -334,8 +336,8 @@ pub(crate) mod tests {
             ("password".to_string(), "secret".to_string()),
         ];
         let encrypted = encrypt_params(&session, &params);
-        let decrypted = decrypt_response(&session, &encrypted).expect("aller-retour");
-        let decoded = decode_assoc(decrypted.as_bytes()).expect("paramètres");
+        let decrypted = decrypt_response(&session, &encrypted).expect("round trip");
+        let decoded = decode_assoc(decrypted.as_bytes()).expect("parameters");
         assert_eq!(decoded[1].1, b"secret");
 
         let mut truncated = encrypted.to_vec();
@@ -351,7 +353,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pinned_key_is_rsa4096() {
-        let key = pinned_public_key().expect("clé épinglée");
+        let key = pinned_public_key().expect("pinned key");
         assert_eq!(key.size(), 512);
         assert!(public_key_from_base64("AAAA", "AQAB").is_err());
         // An RSA-2048 modulus is refused: the contract is RSA-4096.

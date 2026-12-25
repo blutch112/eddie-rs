@@ -12,6 +12,7 @@ use std::time::Duration;
 use wait_timeout::ChildExt;
 
 use crate::error::{Error, Result};
+use crate::{tr, trf};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const SAFE_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
@@ -101,7 +102,7 @@ impl LinuxCommandRunner {
             Program::Wg => Ok(&self.wg),
             Program::Resolvectl => Ok(&self.resolvectl),
             Program::Nft => self.nft.as_deref().ok_or_else(|| {
-                Error::Helper("nft est requis uniquement pour le Network Lock".into())
+                Error::Helper(tr!("nft is only required for the Network Lock").into_owned())
             }),
         }
     }
@@ -128,16 +129,14 @@ impl CommandRunner for LinuxCommandRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = command.spawn().map_err(|error| {
-            Error::Helper(format!(
-                "impossible de démarrer {} : {error}",
-                program.name()
-            ))
-        })?;
+        let mut child = command
+            .spawn()
+            .map_err(|error| Error::Helper(trf!("cannot start {0}: {1}", program.name(), error)))?;
         if let Some(input) = input {
-            let mut stdin = child.stdin.take().ok_or_else(|| {
-                Error::Helper(format!("stdin indisponible pour {}", program.name()))
-            })?;
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| Error::Helper(trf!("stdin unavailable for {0}", program.name())))?;
             stdin.write_all(input)?;
         }
 
@@ -153,8 +152,8 @@ impl CommandRunner for LinuxCommandRunner {
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                Err(Error::Helper(format!(
-                    "commande {} expirée après {} s",
+                Err(Error::Helper(trf!(
+                    "command {0} timed out after {1} s",
                     program.name(),
                     COMMAND_TIMEOUT.as_secs()
                 )))
@@ -180,15 +179,17 @@ fn find_executable(program: Program) -> Result<PathBuf> {
             return Ok(path);
         }
     }
-    Err(Error::Helper(format!(
-        "exécutable {} introuvable ou non approuvé : root propriétaire, écriture et ancêtres sécurisés requis",
+    Err(Error::Helper(trf!(
+        "executable {0} not found or not approved: root ownership, non-writable permissions and secure ancestors required",
         program.name()
     )))
 }
 
 pub fn validate_root_ancestors(path: &Path) -> Result<()> {
     if !path.is_absolute() {
-        return Err(Error::Config("un chemin absolu est requis".into()));
+        return Err(Error::Config(
+            tr!("an absolute path is required").into_owned(),
+        ));
     }
     for ancestor in path.ancestors().skip(1) {
         let metadata = fs::symlink_metadata(ancestor)?;
@@ -197,8 +198,8 @@ pub fn validate_root_ancestors(path: &Path) -> Result<()> {
             || metadata.uid() != 0
             || metadata.permissions().mode() & 0o022 != 0
         {
-            return Err(Error::Config(format!(
-                "ancêtre non approuvé : {} doit être un répertoire root non inscriptible par le groupe ou les autres",
+            return Err(Error::Config(trf!(
+                "unapproved ancestor: {0} must be a root-owned directory not writable by group or others",
                 ancestor.display()
             )));
         }
@@ -231,14 +232,14 @@ pub fn peer_uid(stream: &UnixStream) -> Result<u32> {
             &mut length,
         );
         if result != 0 {
-            return Err(Error::Ipc(format!(
-                "SO_PEERCRED impossible : {}",
+            return Err(Error::Ipc(trf!(
+                "SO_PEERCRED failed: {0}",
                 std::io::Error::last_os_error()
             )));
         }
         if length as usize != std::mem::size_of::<libc::ucred>() {
             return Err(Error::Ipc(
-                "réponse SO_PEERCRED de taille inattendue".into(),
+                tr!("unexpected SO_PEERCRED response size").into_owned(),
             ));
         }
         Ok(credentials.uid)
@@ -248,13 +249,13 @@ pub fn peer_uid(stream: &UnixStream) -> Result<u32> {
 #[cfg(not(target_os = "linux"))]
 pub fn peer_uid(_stream: &UnixStream) -> Result<u32> {
     Err(Error::Ipc(
-        "SO_PEERCRED est uniquement disponible sous Linux".into(),
+        tr!("SO_PEERCRED is only available on Linux").into_owned(),
     ))
 }
 
 pub fn chown_root(path: &Path, gid: u32) -> Result<()> {
     let path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| Error::Config("chemin contenant un octet NUL".into()))?;
+        .map_err(|_| Error::Config(tr!("path contains a NUL byte").into_owned()))?;
     // SAFETY: the CString is NUL-terminated and stays alive during the call. The ancestors have
     // been validated as root non-writable before this call by the server.
     let result = unsafe { libc::chown(path.as_ptr(), 0, gid) };
@@ -272,7 +273,7 @@ pub struct MemoryFile {
 
 impl MemoryFile {
     pub fn new(data: &[u8]) -> Result<Self> {
-        let name = CString::new("eddie-rs-wg").expect("nom memfd statique");
+        let name = CString::new("eddie-rs-wg").expect("static memfd name");
         // SAFETY: the name is a valid CString. Without MFD_CLOEXEC, the descriptor is
         // intentionally inherited by the only child spawned during its lifetime.
         let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_ALLOW_SEALING) };
@@ -303,8 +304,8 @@ mod tests {
 
     #[test]
     fn peer_credentials_match_current_user() {
-        let (client, _server) = UnixStream::pair().expect("paire");
-        assert_eq!(peer_uid(&client).expect("uid pair"), current_uid());
+        let (client, _server) = UnixStream::pair().expect("pair");
+        assert_eq!(peer_uid(&client).expect("peer uid"), current_uid());
     }
 
     #[test]
@@ -313,7 +314,7 @@ mod tests {
         let path = file.path();
         assert!(path.starts_with("/proc/self/fd/"));
         assert_eq!(
-            fs::read(path).expect("lecture memfd"),
+            fs::read(path).expect("memfd read"),
             b"configuration secrete"
         );
     }

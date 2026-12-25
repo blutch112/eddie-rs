@@ -14,6 +14,7 @@ use zeroize::Zeroize;
 
 use crate::error::{Error, Result};
 use crate::MAX_PROFILE_BYTES;
+use crate::{tr, trf};
 
 pub const WG_FW_MARK: u32 = 51_820;
 pub const ROUTE_TABLE: u32 = 51_820;
@@ -68,27 +69,29 @@ impl WireGuardProfile {
     pub fn validate(&self) -> Result<()> {
         if self.addresses.is_empty() {
             return Err(Error::Profile(
-                "au moins une adresse d’interface est requise".into(),
+                tr!("at least one interface address is required").into_owned(),
             ));
         }
         if self.dns.is_empty() {
             return Err(Error::Profile(
-                "au moins un serveur DNS est requis pour éviter une fuite DNS".into(),
+                tr!("at least one DNS server is required to prevent a DNS leak").into_owned(),
             ));
         }
         if self.peer.allowed_ips.is_empty() {
-            return Err(Error::Profile("AllowedIPs ne peut pas être vide".into()));
+            return Err(Error::Profile(
+                tr!("AllowedIPs cannot be empty").into_owned(),
+            ));
         }
         if self.peer.endpoint.port() == 0 {
             return Err(Error::Profile(
-                "le port de l’endpoint doit être non nul".into(),
+                tr!("the endpoint port must be non-zero").into_owned(),
             ));
         }
         if self.peer.endpoint.ip().is_unspecified()
             || self.peer.endpoint.ip().is_multicast()
             || self.peer.endpoint.ip().is_loopback()
         {
-            return Err(Error::Profile("endpoint IP non valide".into()));
+            return Err(Error::Profile(tr!("invalid endpoint IP").into_owned()));
         }
         if self
             .dns
@@ -96,7 +99,7 @@ impl WireGuardProfile {
             .any(|ip| ip.is_unspecified() || ip.is_multicast() || ip.is_loopback())
         {
             return Err(Error::Profile(
-                "serveur DNS loopback, unspecified ou multicast refusé".into(),
+                tr!("loopback, unspecified or multicast DNS server refused").into_owned(),
             ));
         }
         for dns in &self.dns {
@@ -105,16 +108,21 @@ impl WireGuardProfile {
                     network.addr().is_ipv4() == dns.is_ipv4() && network.contains(dns)
                 });
             if !covered {
-                return Err(Error::Profile(format!(
-                    "le DNS {dns} n’est couvert par aucun AllowedIPs de même famille"
+                return Err(Error::Profile(trf!(
+                    "DNS {0} is not covered by any AllowedIPs of the same family",
+                    dns
                 )));
             }
         }
         if self.mtu.is_some_and(|mtu| mtu < 1280) {
-            return Err(Error::Profile("le MTU minimal accepté est 1280".into()));
+            return Err(Error::Profile(
+                tr!("the minimum accepted MTU is 1280").into_owned(),
+            ));
         }
         if self.listen_port == Some(0) {
-            return Err(Error::Profile("ListenPort doit être non nul".into()));
+            return Err(Error::Profile(
+                tr!("ListenPort must be non-zero").into_owned(),
+            ));
         }
         validate_key("PrivateKey", &self.private_key)?;
         validate_key("PublicKey", &self.peer.public_key)?;
@@ -147,8 +155,8 @@ impl WireGuardProfile {
     }
 
     pub fn summary(&self) -> String {
-        format!(
-            "adresses={} dns={} endpoint={} allowed_ips={} mtu={}",
+        trf!(
+            "addresses={0} dns={1} endpoint={2} allowed_ips={3} mtu={4}",
             join_networks(&self.addresses),
             join_ips(&self.dns),
             self.peer.endpoint,
@@ -168,7 +176,7 @@ impl fmt::Debug for WireGuardProfile {
             .field("dns", &self.dns)
             .field("mtu", &self.mtu)
             .field("listen_port", &self.listen_port)
-            .field("private_key", &"<masqué>")
+            .field("private_key", &tr!("<hidden>"))
             .field("peer", &self.peer)
             .finish()
     }
@@ -185,7 +193,7 @@ impl fmt::Debug for PeerConfig {
         formatter
             .debug_struct("PeerConfig")
             .field("public_key", &self.public_key)
-            .field("preshared_key", &"<masqué>")
+            .field("preshared_key", &tr!("<hidden>"))
             .field("endpoint", &self.endpoint)
             .field("allowed_ips", &self.allowed_ips)
             .field("persistent_keepalive", &self.persistent_keepalive)
@@ -225,7 +233,7 @@ impl PeerConfig {
 
 pub fn parse(input: &str) -> Result<WireGuardProfile> {
     if input.len() > MAX_PROFILE_BYTES {
-        return Err(Error::Profile("profil trop volumineux".into()));
+        return Err(Error::Profile(tr!("profile too large").into_owned()));
     }
 
     let mut interface: Option<BTreeMap<String, String>> = None;
@@ -240,13 +248,16 @@ pub fn parse(input: &str) -> Result<WireGuardProfile> {
         }
         if line.starts_with('[') {
             if !line.ends_with(']') {
-                return Err(profile_line(line_number, "section mal formée"));
+                return Err(profile_line(line_number, &tr!("malformed section")));
             }
             let name = line[1..line.len() - 1].trim().to_ascii_lowercase();
             section = match name.as_str() {
                 "interface" => {
                     if interface.is_some() {
-                        return Err(profile_line(line_number, "section [Interface] dupliquée"));
+                        return Err(profile_line(
+                            line_number,
+                            &tr!("duplicate [Interface] section"),
+                        ));
                     }
                     interface = Some(BTreeMap::new());
                     Section::Interface
@@ -255,38 +266,43 @@ pub fn parse(input: &str) -> Result<WireGuardProfile> {
                     peers.push(BTreeMap::new());
                     Section::Peer(peers.len() - 1)
                 }
-                _ => return Err(profile_line(line_number, "section inconnue")),
+                _ => return Err(profile_line(line_number, &tr!("unknown section"))),
             };
             continue;
         }
 
         let (key, value) = line
             .split_once('=')
-            .ok_or_else(|| profile_line(line_number, "directive sans « = »"))?;
+            .ok_or_else(|| profile_line(line_number, &tr!("directive without '='")))?;
         let key = key.trim().to_ascii_lowercase();
         let value = value.trim();
         if key.is_empty() || value.is_empty() {
-            return Err(profile_line(line_number, "clé ou valeur vide"));
+            return Err(profile_line(line_number, &tr!("empty key or value")));
         }
         let target = match section {
-            Section::None => return Err(profile_line(line_number, "directive hors section")),
-            Section::Interface => interface.as_mut().expect("interface initialisée"),
+            Section::None => {
+                return Err(profile_line(
+                    line_number,
+                    &tr!("directive outside a section"),
+                ))
+            }
+            Section::Interface => interface.as_mut().expect("interface initialized"),
             Section::Peer(index) => &mut peers[index],
         };
         if target.insert(key, value.to_string()).is_some() {
-            return Err(profile_line(line_number, "directive dupliquée"));
+            return Err(profile_line(line_number, &tr!("duplicate directive")));
         }
     }
 
     let interface =
-        interface.ok_or_else(|| Error::Profile("section [Interface] absente".into()))?;
+        interface.ok_or_else(|| Error::Profile(tr!("missing [Interface] section").into_owned()))?;
     if peers.len() != 1 {
-        return Err(Error::Profile(format!(
-            "exactement une section [Peer] est requise pour le MVP ; {} trouvée(s)",
+        return Err(Error::Profile(trf!(
+            "exactly one [Peer] section is required for the MVP; {0} found",
             peers.len()
         )));
     }
-    let peer = peers.pop().expect("un peer présent");
+    let peer = peers.pop().expect("peer present");
 
     ensure_known(
         &interface,
@@ -319,7 +335,7 @@ pub fn parse(input: &str) -> Result<WireGuardProfile> {
         endpoint: required(&peer, "endpoint")?
             .parse::<SocketAddr>()
             .map_err(|_| {
-                Error::Profile("Endpoint doit être une IP numérique avec un port".into())
+                Error::Profile(tr!("Endpoint must be a numeric IP with a port").into_owned())
             })?,
         allowed_ips: parse_networks(required(&peer, "allowedips")?)?,
         persistent_keepalive: optional(&peer, "persistentkeepalive")
@@ -347,29 +363,29 @@ pub fn read_file(path: &Path) -> Result<WireGuardProfile> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(Error::Profile(
-            "le profil doit être un fichier régulier".into(),
+            tr!("the profile must be a regular file").into_owned(),
         ));
     }
     if metadata.len() > MAX_PROFILE_BYTES as u64 {
-        return Err(Error::Profile("profil trop volumineux".into()));
+        return Err(Error::Profile(tr!("profile too large").into_owned()));
     }
     if metadata.permissions().mode() & 0o077 != 0 {
         return Err(Error::Profile(
-            "permissions trop larges ; exécutez chmod 600 sur le profil".into(),
+            tr!("permissions too broad; run chmod 600 on the profile").into_owned(),
         ));
     }
     // SAFETY: geteuid takes no argument and has no security prerequisite.
     let euid = unsafe { libc::geteuid() };
     if metadata.uid() != euid {
         return Err(Error::Profile(
-            "le profil doit appartenir à l’utilisateur courant".into(),
+            tr!("the profile must be owned by the current user").into_owned(),
         ));
     }
     let mut content = String::new();
     file.take(MAX_PROFILE_BYTES as u64 + 1)
         .read_to_string(&mut content)?;
     if content.len() > MAX_PROFILE_BYTES {
-        return Err(Error::Profile("profil trop volumineux".into()));
+        return Err(Error::Profile(tr!("profile too large").into_owned()));
     }
     parse(&content)
 }
@@ -384,8 +400,9 @@ enum Section {
 fn ensure_known(values: &BTreeMap<String, String>, allowed: &[&str]) -> Result<()> {
     for key in values.keys() {
         if !allowed.contains(&key.as_str()) {
-            return Err(Error::Profile(format!(
-                "directive interdite ou inconnue « {key} »"
+            return Err(Error::Profile(trf!(
+                "forbidden or unknown directive '{0}'",
+                key
             )));
         }
     }
@@ -396,7 +413,7 @@ fn required<'a>(values: &'a BTreeMap<String, String>, key: &str) -> Result<&'a s
     values
         .get(key)
         .map(String::as_str)
-        .ok_or_else(|| Error::Profile(format!("directive obligatoire « {key} » absente")))
+        .ok_or_else(|| Error::Profile(trf!("missing required directive '{0}'", key)))
 }
 
 fn optional<'a>(values: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
@@ -414,9 +431,9 @@ pub(crate) fn parse_network(item: &str) -> Result<IpNet> {
     if let Ok(ip) = item.parse::<IpAddr>() {
         let prefix = if ip.is_ipv4() { 32 } else { 128 };
         return IpNet::new(ip, prefix)
-            .map_err(|_| Error::Profile(format!("réseau IP invalide « {item} »")));
+            .map_err(|_| Error::Profile(trf!("invalid IP network '{0}'", item)));
     }
-    Err(Error::Profile(format!("réseau IP invalide « {item} »")))
+    Err(Error::Profile(trf!("invalid IP network '{0}'", item)))
 }
 
 pub(crate) fn parse_ips(value: &str) -> Result<Vec<IpAddr>> {
@@ -424,7 +441,7 @@ pub(crate) fn parse_ips(value: &str) -> Result<Vec<IpAddr>> {
         .into_iter()
         .map(|item| {
             item.parse::<IpAddr>()
-                .map_err(|_| Error::Profile(format!("adresse IP invalide « {item} »")))
+                .map_err(|_| Error::Profile(trf!("invalid IP address '{0}'", item)))
         })
         .collect()
 }
@@ -432,7 +449,9 @@ pub(crate) fn parse_ips(value: &str) -> Result<Vec<IpAddr>> {
 fn split_list(value: &str) -> Result<Vec<&str>> {
     let items: Vec<&str> = value.split(',').map(str::trim).collect();
     if items.is_empty() || items.iter().any(|item| item.is_empty()) {
-        return Err(Error::Profile("liste vide ou élément vide".into()));
+        return Err(Error::Profile(
+            tr!("empty list or empty element").into_owned(),
+        ));
     }
     Ok(items)
 }
@@ -440,14 +459,15 @@ fn split_list(value: &str) -> Result<Vec<&str>> {
 fn parse_number<T: std::str::FromStr>(name: &str, value: &str) -> Result<T> {
     value
         .parse::<T>()
-        .map_err(|_| Error::Profile(format!("valeur numérique invalide pour {name}")))
+        .map_err(|_| Error::Profile(trf!("invalid numeric value for {0}", name)))
 }
 
 fn validate_key(name: &str, value: &str) -> Result<()> {
     match BASE64.decode(value) {
         Ok(bytes) if bytes.len() == 32 => Ok(()),
-        _ => Err(Error::Profile(format!(
-            "{name} doit être une clé Base64 de 32 octets"
+        _ => Err(Error::Profile(trf!(
+            "{0} must be a 32-byte Base64 key",
+            name
         ))),
     }
 }
@@ -469,7 +489,7 @@ fn join_ips(values: &[IpAddr]) -> String {
 }
 
 fn profile_line(line: usize, message: &str) -> Error {
-    Error::Profile(format!("ligne {line} : {message}"))
+    Error::Profile(trf!("line {0}: {1}", line, message))
 }
 
 #[cfg(test)]
@@ -487,7 +507,7 @@ mod tests {
 
     #[test]
     fn parse_valid_profile_and_redact_debug() {
-        let profile = parse(&valid_profile()).expect("profil valide");
+        let profile = parse(&valid_profile()).expect("valid profile");
         assert_eq!(profile.addresses.len(), 1);
         assert_eq!(profile.peer.allowed_ips.len(), 2);
         assert_eq!(profile.listen_port, Some(51820));

@@ -27,7 +27,7 @@ fn user_xml() -> String {
 }
 
 fn write_private(path: &Path, content: &str) {
-    fs::write(path, content).expect("écriture");
+    fs::write(path, content).expect("write");
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("permissions");
 }
 
@@ -51,18 +51,18 @@ fn prepared_config_with(config_content: &str) -> (tempfile::TempDir, std::path::
 fn servers_prints_a_table_without_leaking_keys() {
     let (_directory, config) = prepared_config();
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("servers")
         .arg("--config")
         .arg(&config)
         .assert()
         .success()
-        .stdout(predicate::str::contains("Serveur"))
+        .stdout(predicate::str::contains("Server"))
         .stdout(predicate::str::contains("Aldebaran"))
         .stdout(predicate::str::contains("Adhara"))
         .stdout(predicate::str::contains("1637"))
         .stdout(predicate::str::contains("192.0.2.10"))
-        .stdout(predicate::str::contains("indisponible"))
+        .stdout(predicate::str::contains("unavailable"))
         .stdout(predicate::str::contains(BASE64.encode([1_u8; 32])).not())
         .stdout(predicate::str::contains(BASE64.encode([3_u8; 32])).not());
 }
@@ -72,7 +72,7 @@ fn servers_filters_country_search_and_limit() {
     let (_directory, config) = prepared_config();
     // Country filter: only the German server remains.
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("servers")
         .arg("--config")
         .arg(&config)
@@ -85,7 +85,7 @@ fn servers_filters_country_search_and_limit() {
 
     // Search filter on the city name, case-insensitive.
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("servers")
         .arg("--config")
         .arg(&config)
@@ -98,7 +98,7 @@ fn servers_filters_country_search_and_limit() {
 
     // Limit: a single row is displayed.
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("servers")
         .arg("--config")
         .arg(&config)
@@ -106,7 +106,7 @@ fn servers_filters_country_search_and_limit() {
         .arg("1")
         .assert()
         .success()
-        .stdout(predicate::str::contains("1 serveur(s) affiché(s) sur 3"));
+        .stdout(predicate::str::contains("1 server(s) shown out of 3"));
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn servers_without_cache_points_to_login() {
     let config = directory.path().join("airvpn.toml");
     fs::write(&config, "").expect("configuration");
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("servers")
         .arg("--config")
         .arg(&config)
@@ -130,7 +130,7 @@ fn connect_builds_valid_profile_then_requires_helper() {
     let (_directory, config) = prepared_config_with("skip_connect_check = true\n");
     let missing_socket = config.with_extension("sock-absent");
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("--socket")
         .arg(&missing_socket)
         .arg("connect")
@@ -139,11 +139,11 @@ fn connect_builds_valid_profile_then_requires_helper() {
         .arg(&config)
         .assert()
         .failure()
-        .stdout(predicate::str::contains("Profil généré"))
+        .stdout(predicate::str::contains("Generated profile"))
         .stdout(predicate::str::contains("endpoint=192.0.2.10:1637"))
         .stdout(predicate::str::contains(BASE64.encode([1_u8; 32])).not())
         .stderr(predicate::str::contains("skip_connect_check"))
-        .stderr(predicate::str::contains("connexion impossible"));
+        .stderr(predicate::str::contains("cannot connect"));
 }
 
 #[test]
@@ -152,14 +152,14 @@ fn connect_fails_closed_without_credentials() {
     // generated and no connection is attempted.
     let (_directory, config) = prepared_config();
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("connect")
         .arg("Aldebaran")
         .arg("--config")
         .arg(&config)
         .assert()
         .failure()
-        .stdout(predicate::str::contains("Profil généré").not())
+        .stdout(predicate::str::contains("Generated profile").not())
         .stderr(predicate::str::contains("airvpn-credentials.toml"));
 }
 
@@ -172,32 +172,32 @@ fn connect_refuses_stale_manifest_in_fail_closed_mode() {
         "login = \"utilisateur-test\"\npassword = \"x\"\n",
     );
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("connect")
         .arg("Aldebaran")
         .arg("--config")
         .arg(&config)
         .assert()
         .failure()
-        .stdout(predicate::str::contains("Profil généré").not())
-        .stderr(predicate::str::contains("périmé"));
+        .stdout(predicate::str::contains("Generated profile").not())
+        .stderr(predicate::str::contains("stale"));
 }
 
 #[test]
 fn connect_rejects_unknown_and_blocked_servers() {
-    let (_directory, config) = prepared_config();
+    let (_directory, config) = prepared_config_with("skip_connect_check = true\n");
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("connect")
         .arg("Inconnu")
         .arg("--config")
         .arg(&config)
         .assert()
         .failure()
-        .stderr(predicate::str::contains("absent du manifest"));
+        .stderr(predicate::str::contains("unknown server"));
 
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("connect")
         .arg("Bloque")
         .arg("--config")
@@ -211,7 +211,7 @@ fn connect_rejects_unknown_and_blocked_servers() {
 fn login_rejects_insecure_credentials_before_network() {
     let directory = tempfile::tempdir().expect("tempdir");
     let credentials = directory.path().join("credentials.toml");
-    fs::write(&credentials, "login = \"foo\"\npassword = \"bar\"\n").expect("identifiants");
+    fs::write(&credentials, "login = \"foo\"\npassword = \"bar\"\n").expect("credentials");
     fs::set_permissions(&credentials, fs::Permissions::from_mode(0o644)).expect("permissions");
     let config = directory.path().join("airvpn.toml");
     fs::write(
@@ -223,7 +223,7 @@ fn login_rejects_insecure_credentials_before_network() {
     )
     .expect("configuration");
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("login")
         .arg("--config")
         .arg(&config)
@@ -244,7 +244,7 @@ fn login_fails_cleanly_when_bootstrap_is_unreachable() {
     )
     .expect("configuration");
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("login")
         .arg("--config")
         .arg(&config)
@@ -260,13 +260,13 @@ fn status_prints_a_table() {
     let directory = tempfile::tempdir().expect("tempdir");
     let missing_socket = directory.path().join("absent.sock");
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("--socket")
         .arg(&missing_socket)
         .arg("status")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("connexion impossible"));
+        .stderr(predicate::str::contains("cannot connect"));
 }
 
 #[test]
@@ -277,7 +277,7 @@ fn completions_are_generated_for_each_shell() {
         ("fish", "complete -c eddie-rs"),
     ] {
         Command::cargo_bin("eddie-rs")
-            .expect("binaire")
+            .expect("binary")
             .arg("completions")
             .arg(shell)
             .assert()
@@ -295,7 +295,7 @@ fn init_writes_credentials_securely_and_refuses_overwrite() {
     let credentials = directory.path().join("airvpn-credentials.toml");
 
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("init")
         .arg("--config")
         .arg(&config)
@@ -310,14 +310,14 @@ fn init_writes_credentials_securely_and_refuses_overwrite() {
         // The password must not appear in the output.
         .stdout(predicate::str::contains("mot-de-passe-secret").not());
 
-    let metadata = fs::metadata(&credentials).expect("métadonnées");
+    let metadata = fs::metadata(&credentials).expect("metadata");
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-    let content = fs::read_to_string(&credentials).expect("lecture");
+    let content = fs::read_to_string(&credentials).expect("read");
     assert!(content.contains("utilisateur-test"));
 
     // No overwrite without --force.
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("init")
         .arg("--config")
         .arg(&config)
@@ -332,7 +332,7 @@ fn init_writes_credentials_securely_and_refuses_overwrite() {
 
     // --login is required with --password-stdin.
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("init")
         .arg("--config")
         .arg(&config)

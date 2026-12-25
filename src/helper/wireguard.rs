@@ -13,6 +13,7 @@ use crate::error::{Error, Result};
 use crate::helper::system::{CommandOutput, CommandRunner, MemoryFile, Program};
 use crate::profile::{WireGuardProfile, ROUTE_TABLE, RULE_PRIORITY};
 use crate::INTERFACE_NAME;
+use crate::{tr, trf};
 
 const NFT_TABLE: &str = "eddie_rs";
 const NFT_CHAIN: &str = "output";
@@ -85,8 +86,8 @@ impl<R: CommandRunner> WireGuardManager<R> {
         profile.validate()?;
         if self.read_state()?.is_some() {
             return Err(Error::Helper(
-                "un tunnel est déjà enregistré ; disconnect est requis avant toute nouvelle application"
-                    .into(),
+                tr!("a tunnel is already registered; disconnect is required before any new application")
+                    .into_owned(),
             ));
         }
         self.preflight(kill_switch)?;
@@ -111,20 +112,23 @@ impl<R: CommandRunner> WireGuardManager<R> {
             };
             let mut messages = vec![error.to_string()];
             if let Err(rollback) = rollback {
-                messages.push(format!("rollback incomplet : {rollback}"));
+                messages.push(trf!("incomplete rollback: {0}", rollback));
             }
             if let Err(state_error) = state_result {
-                messages.push(format!("persistance de l’état : {state_error}"));
+                messages.push(trf!("state persistence: {0}", state_error));
             }
-            messages.push("relancez disconnect pour réconcilier l’état".into());
+            messages.push(tr!("run disconnect again to reconcile the state").into_owned());
             return Err(Error::Helper(messages.join(" ; ")));
         }
-        Ok(format!("connexion WireGuard établie sur {INTERFACE_NAME}"))
+        Ok(trf!(
+            "WireGuard connection established on {0}",
+            INTERFACE_NAME
+        ))
     }
 
     pub fn remove(&self) -> Result<String> {
         let Some(state) = self.read_state()? else {
-            return Ok("aucun tunnel géré par ce helper".into());
+            return Ok(tr!("no tunnel managed by this helper").into_owned());
         };
         let cleanup = self.cleanup_state(&state);
         let state_result = match &cleanup {
@@ -136,18 +140,19 @@ impl<R: CommandRunner> WireGuardManager<R> {
             }
         };
         if cleanup.is_ok() && state_result.is_ok() {
-            return Ok(format!(
-                "interface {INTERFACE_NAME} et ressources associées supprimées"
+            return Ok(trf!(
+                "interface {0} and associated resources removed",
+                INTERFACE_NAME
             ));
         }
         let mut messages = Vec::new();
         if let Err(error) = cleanup {
-            messages.push(format!("nettoyage incomplet : {error}"));
+            messages.push(trf!("incomplete cleanup: {0}", error));
         }
         if let Err(error) = state_result {
-            messages.push(format!("persistance de l’état : {error}"));
+            messages.push(trf!("state persistence: {0}", error));
         }
-        messages.push("relancez disconnect pour réconcilier l’état".into());
+        messages.push(tr!("run disconnect again to reconcile the state").into_owned());
         Err(Error::Helper(messages.join(" ; ")))
     }
 
@@ -168,7 +173,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
                 interface_present: false,
                 handshake_recent: false,
                 degraded,
-                detail: degraded.then(|| "ressources résiduelles à nettoyer".into()),
+                detail: degraded.then(|| tr!("residual resources to clean up").into_owned()),
             });
         }
         if state.is_none() {
@@ -176,7 +181,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
                 interface_present: true,
                 handshake_recent: false,
                 degraded: true,
-                detail: Some("interface présente mais non gérée par ce helper".into()),
+                detail: Some(tr!("interface present but not managed by this helper").into_owned()),
             });
         }
 
@@ -190,7 +195,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
                 interface_present: true,
                 handshake_recent: false,
                 degraded: true,
-                detail: Some("lecture du handshake WireGuard impossible".into()),
+                detail: Some(tr!("cannot read the WireGuard handshake").into_owned()),
             });
         }
         let latest = latest_handshake(&output.stdout);
@@ -202,11 +207,11 @@ impl<R: CommandRunner> WireGuardManager<R> {
             timestamp > 0 && now.saturating_sub(timestamp) <= HANDSHAKE_TIMEOUT_SECS
         });
         let detail = match latest {
-            Some(timestamp) if timestamp > 0 => Some(format!(
-                "dernier handshake il y a {} s",
+            Some(timestamp) if timestamp > 0 => Some(trf!(
+                "last handshake {0} s ago",
                 now.saturating_sub(timestamp)
             )),
-            _ => Some("aucun handshake reçu".into()),
+            _ => Some(tr!("no handshake received").into_owned()),
         };
         Ok(StatusInfo {
             interface_present: true,
@@ -357,9 +362,10 @@ impl<R: CommandRunner> WireGuardManager<R> {
             }
         }
         if routes.len() > MAX_LAN_ROUTES {
-            return Err(Error::Helper(format!(
-                "trop de sous-réseaux connectés ({} > {MAX_LAN_ROUTES}) ; keep-lan refusé",
-                routes.len()
+            return Err(Error::Helper(trf!(
+                "too many connected subnets ({0} > {1}); keep-lan refused",
+                routes.len(),
+                MAX_LAN_ROUTES
             )));
         }
         Ok(routes)
@@ -423,8 +429,9 @@ impl<R: CommandRunner> WireGuardManager<R> {
 
     fn preflight(&self, kill_switch: bool) -> Result<()> {
         if self.interface_exists()? {
-            return Err(Error::Helper(format!(
-                "l’interface {INTERFACE_NAME} existe déjà ; refus de remplacer une ressource non enregistrée"
+            return Err(Error::Helper(trf!(
+                "interface {0} already exists; refusing to replace an unregistered resource",
+                INTERFACE_NAME
             )));
         }
         for args in [
@@ -442,14 +449,15 @@ impl<R: CommandRunner> WireGuardManager<R> {
             }
             if output.stdout.iter().any(|byte| !byte.is_ascii_whitespace()) {
                 return Err(Error::Helper(
-                    "des règles ou routes réservées existent déjà ; aucun nettoyage automatique d’une ressource inconnue"
-                        .into(),
+                    tr!("reserved rules or routes already exist; no automatic cleanup of an unknown resource")
+                        .into_owned(),
                 ));
             }
         }
         if kill_switch && self.nft_table_exists()? {
             return Err(Error::Helper(
-                "la table nftables eddie_rs existe déjà ; refus de la remplacer".into(),
+                tr!("the nftables eddie_rs table already exists; refusing to replace it")
+                    .into_owned(),
             ));
         }
         Ok(())
@@ -491,8 +499,8 @@ impl<R: CommandRunner> WireGuardManager<R> {
                     ),
                     Ok(false) => {
                         first_error = Some(Error::Helper(
-                            "refus de supprimer une interface qui n’est plus un device WireGuard"
-                                .into(),
+                            tr!("refusing to delete an interface that is no longer a WireGuard device")
+                                .into_owned(),
                         ));
                     }
                     Err(error) => first_error = Some(error),
@@ -609,16 +617,16 @@ impl<R: CommandRunner> WireGuardManager<R> {
         let metadata = file.metadata()?;
         if metadata.uid() != 0 || metadata.permissions().mode() & 0o077 != 0 {
             return Err(Error::Helper(
-                "état root invalide : propriétaire root et mode 0600 requis".into(),
+                tr!("invalid root state: root owner and mode 0600 required").into_owned(),
             ));
         }
         if metadata.len() > MAX_STATE_BYTES {
-            return Err(Error::Helper("état root trop volumineux".into()));
+            return Err(Error::Helper(tr!("root state too large").into_owned()));
         }
         let mut bytes = Vec::new();
         file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() > MAX_STATE_BYTES as usize {
-            return Err(Error::Helper("état root trop volumineux".into()));
+            return Err(Error::Helper(tr!("root state too large").into_owned()));
         }
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
@@ -626,10 +634,9 @@ impl<R: CommandRunner> WireGuardManager<R> {
     fn write_state(&self, state: Option<&ActiveState>) -> Result<()> {
         match state {
             Some(state) => {
-                let parent = self
-                    .state_path
-                    .parent()
-                    .ok_or_else(|| Error::Helper("répertoire parent de l’état absent".into()))?;
+                let parent = self.state_path.parent().ok_or_else(|| {
+                    Error::Helper(tr!("state parent directory missing").into_owned())
+                })?;
                 let mut file = NamedTempFile::new_in(parent)?;
                 file.as_file()
                     .set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -637,7 +644,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
                 file.write_all(&payload)?;
                 file.flush()?;
                 file.persist(&self.state_path).map_err(|error| {
-                    Error::Helper(format!("impossible de persister l’état : {}", error.error))
+                    Error::Helper(trf!("cannot persist state: {0}", error.error))
                 })?;
                 Ok(())
             }
@@ -721,25 +728,25 @@ fn latest_handshake(bytes: &[u8]) -> Option<u64> {
 }
 
 fn command_error_args(program: Program, args: &[String], output: &CommandOutput) -> Error {
-    Error::Helper(format!(
-        "échec de {} {:?} (code {})",
+    Error::Helper(trf!(
+        "command {0} {1} failed (code {2})",
         program.name(),
-        args,
+        format!("{args:?}"),
         output
             .code
             .map(|code| code.to_string())
-            .unwrap_or_else(|| "inconnu".into())
+            .unwrap_or_else(|| tr!("unknown").into_owned())
     ))
 }
 
 fn command_error(program: Program, output: &CommandOutput) -> Error {
-    Error::Helper(format!(
-        "échec de {} (code {})",
+    Error::Helper(trf!(
+        "command {0} failed (code {1})",
         program.name(),
         output
             .code
             .map(|code| code.to_string())
-            .unwrap_or_else(|| "inconnu".into())
+            .unwrap_or_else(|| tr!("unknown").into_owned())
     ))
 }
 
@@ -906,7 +913,7 @@ mod tests {
             BASE64.encode([1_u8; 32]),
             BASE64.encode([2_u8; 32])
         );
-        profile::parse(&input).expect("profil valide")
+        profile::parse(&input).expect("valid profile")
     }
 
     #[test]
@@ -919,7 +926,7 @@ mod tests {
         let firewall = calls
             .iter()
             .find(|call| call.program == Program::Nft && call.args == strings(&["-f", "-"]))
-            .expect("transaction nft");
+            .expect("nft transaction");
         let input = String::from_utf8(firewall.input.clone().expect("input")).expect("UTF-8");
         assert!(input.contains("policy drop"));
         assert!(input.contains("meta mark == 0xca6c"));
@@ -976,8 +983,8 @@ mod tests {
         manager.runner.fail_on(Program::Nft, &["delete", "table"]);
         let error = manager
             .apply(&valid_profile("0.0.0.0/0"), true)
-            .expect_err("double échec");
-        assert!(error.to_string().contains("rollback incomplet"));
+            .expect_err("double failure");
+        assert!(error.to_string().contains("incomplete rollback"));
         assert!(directory.path().join("state.json").exists());
         assert!(manager.status().expect("status").degraded);
     }
@@ -989,8 +996,8 @@ mod tests {
         manager.runner.fail_on(Program::Ip, &["route", "del"]);
         let error = manager
             .apply(&valid_profile("0.0.0.0/0"), true)
-            .expect_err("échecs apply et cleanup");
-        assert!(error.to_string().contains("rollback incomplet"));
+            .expect_err("apply and cleanup failures");
+        assert!(error.to_string().contains("incomplete rollback"));
         let calls = manager.runner.calls();
         assert!(!calls
             .iter()
@@ -1015,7 +1022,7 @@ mod tests {
     #[test]
     fn remove_is_idempotent_and_never_flushes_a_table() {
         let (directory, manager) = manager(FakeRunner::default());
-        manager.remove().expect("remove vide");
+        manager.remove().expect("empty remove");
         manager
             .apply(&valid_profile("0.0.0.0/0, ::/0"), true)
             .expect("apply");
@@ -1057,7 +1064,7 @@ mod tests {
         manager
             .apply(&valid_profile("0.0.0.0/0"), false)
             .expect("apply");
-        let status = manager.status().expect("status sans handshake");
+        let status = manager.status().expect("status without handshake");
         assert!(status.interface_present);
         assert!(!status.handshake_recent);
 
@@ -1117,9 +1124,9 @@ mod tests {
                 call.args.contains(&"enp1s0".into()) && call.args.contains(&"add".into())
             })
             .count();
-        assert_eq!(lan_adds, 2, "une route IPv4 et une route IPv6");
+        assert_eq!(lan_adds, 2, "one IPv4 route and one IPv6 route");
 
-        let state = std::fs::read_to_string(directory.path().join("state.json")).expect("état");
+        let state = std::fs::read_to_string(directory.path().join("state.json")).expect("state");
         assert!(state.contains("enp1s0"));
 
         manager.remove().expect("remove");
@@ -1148,7 +1155,7 @@ mod tests {
         let firewall = calls
             .iter()
             .find(|call| call.program == Program::Nft && call.args == strings(&["-f", "-"]))
-            .expect("transaction nft");
+            .expect("nft transaction");
         let input = String::from_utf8(firewall.input.clone().expect("input")).expect("UTF-8");
         assert!(input.contains("policy drop"));
         assert!(input.contains("ip daddr 192.168.122.0/24 accept"));
@@ -1162,7 +1169,7 @@ mod tests {
             b"198.51.100.0/24 dev lo proto kernel scope link src 198.51.100.1\n".to_vec();
         manager
             .apply_with_options(&valid_profile("0.0.0.0/0, 198.51.100.0/24"), false, true)
-            .expect("apply keep-lan avec préfixe identique");
+            .expect("apply keep-lan with identical prefix");
         let calls = manager.runner.calls();
         // No tunnel route for the exact LAN prefix, only the LAN route.
         assert!(!calls.iter().any(|call| call.args
@@ -1205,7 +1212,7 @@ mod tests {
             b"192.168.122.0/24 dev enp1s0 proto dhcp scope link\n".to_vec();
         manager
             .apply(&valid_profile("0.0.0.0/0"), false)
-            .expect("apply sans keep-lan");
+            .expect("apply without keep-lan");
         assert!(!manager
             .runner
             .calls()

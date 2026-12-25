@@ -20,18 +20,19 @@ use crate::helper::system::{
 };
 use crate::helper::wireguard::WireGuardManager;
 use crate::ipc::{self, Request, Response};
+use crate::{tr, trf};
 
 pub fn run(config: HelperConfig) -> Result<()> {
     if !is_root() {
         return Err(Error::Config(
-            "eddie-rs-helper doit être exécuté en root".into(),
+            tr!("eddie-rs-helper must be run as root").into_owned(),
         ));
     }
     config.validate()?;
     let parent = config
         .socket_path()
         .parent()
-        .ok_or_else(|| Error::Config("répertoire du socket absent".into()))?;
+        .ok_or_else(|| Error::Config(tr!("socket directory missing").into_owned()))?;
     fs::create_dir_all(parent)?;
     validate_root_ancestors(config.socket_path())?;
     let _instance = InstanceGuard::acquire(parent)?;
@@ -49,19 +50,19 @@ pub fn run(config: HelperConfig) -> Result<()> {
         }
     });
 
-    info!(path = %config.socket_path().display(), "helper eddie-rs à l’écoute");
+    info!(path = %config.socket_path().display(), "eddie-rs helper listening");
     while running.load(Ordering::SeqCst) {
         match socket.listener.accept() {
             Ok((mut stream, _)) => {
                 if let Err(error) = handle_connection(&mut stream, &config, &manager) {
-                    warn!(%error, "erreur de traitement IPC");
+                    warn!(%error, "IPC processing error");
                 }
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
             }
             Err(error) => {
-                warn!(%error, "erreur accept IPC");
+                warn!(%error, "IPC accept error");
                 thread::sleep(Duration::from_millis(100));
             }
         }
@@ -79,7 +80,10 @@ fn handle_connection<R: CommandRunner>(
 
     let uid = peer_uid(stream)?;
     if !config.allows_uid(uid) {
-        write_response(stream, &Response::error("unauthorized", "UID non autorisé"))?;
+        write_response(
+            stream,
+            &Response::error("unauthorized", tr!("UID not authorized").into_owned()),
+        )?;
         return Ok(());
     }
 
@@ -98,12 +102,12 @@ fn handle_connection<R: CommandRunner>(
         Err(_) => {
             write_response(
                 stream,
-                &Response::error("invalid_request", "JSON de requête invalide"),
+                &Response::error("invalid_request", tr!("invalid request JSON").into_owned()),
             )?;
             return Ok(());
         }
     };
-    info!(uid, command = request.name(), "requête IPC autorisée");
+    info!(uid, command = request.name(), "authorized IPC request");
 
     let response = match request {
         Request::Status => match manager.status() {
@@ -153,13 +157,13 @@ impl InstanceGuard {
         let metadata = file.metadata()?;
         if metadata.uid() != 0 || metadata.permissions().mode() & 0o077 != 0 {
             return Err(Error::Config(
-                "helper.lock doit appartenir à root et être en 0600".into(),
+                tr!("helper.lock must be owned by root and have mode 0600").into_owned(),
             ));
         }
         // SAFETY: the descriptor is open and valid; flock retains no pointer.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(Error::Helper(format!(
-                "impossible de verrouiller {} : {}",
+            return Err(Error::Helper(trf!(
+                "cannot lock {0}: {1}",
                 path.display(),
                 std::io::Error::last_os_error()
             )));
@@ -179,22 +183,22 @@ impl SocketGuard {
         let path = config.socket_path();
         let parent = path
             .parent()
-            .ok_or_else(|| Error::Config("répertoire du socket absent".into()))?;
+            .ok_or_else(|| Error::Config(tr!("socket directory missing").into_owned()))?;
         fs::create_dir_all(parent)?;
         validate_root_ancestors(path)?;
 
         match fs::symlink_metadata(path) {
             Ok(metadata) => {
                 if !metadata.file_type().is_socket() {
-                    return Err(Error::Config(format!(
-                        "refus de remplacer {} qui n’est pas un socket",
+                    return Err(Error::Config(trf!(
+                        "refusing to replace {0} which is not a socket",
                         path.display()
                     )));
                 }
                 match UnixStream::connect(path) {
                     Ok(_) => {
-                        return Err(Error::Config(format!(
-                            "un helper écoute déjà sur {}",
+                        return Err(Error::Config(trf!(
+                            "a helper is already listening on {0}",
                             path.display()
                         )));
                     }
@@ -202,9 +206,10 @@ impl SocketGuard {
                         fs::remove_file(path)?;
                     }
                     Err(error) => {
-                        return Err(Error::Config(format!(
-                            "état indéterminé du socket {} : {error} ; refus de le supprimer",
-                            path.display()
+                        return Err(Error::Config(trf!(
+                            "undetermined state of socket {0}: {1}; refusing to remove it",
+                            path.display(),
+                            error
                         )));
                     }
                 }
@@ -251,7 +256,7 @@ mod tests {
             _args: &[String],
             _input: Option<&[u8]>,
         ) -> Result<CommandOutput> {
-            panic!("aucune commande système ne doit être appelée dans ce test");
+            panic!("no system command may be called in this test");
         }
     }
 
@@ -265,7 +270,7 @@ mod tests {
     #[test]
     fn second_helper_instance_is_refused() {
         let directory = tempfile::tempdir_in("/run").expect("tempdir root");
-        let _first = InstanceGuard::acquire(directory.path()).expect("premier verrou");
+        let _first = InstanceGuard::acquire(directory.path()).expect("first lock");
         assert!(InstanceGuard::acquire(directory.path()).is_err());
     }
 
@@ -273,7 +278,7 @@ mod tests {
     fn refuse_non_socket_at_socket_path() {
         let directory = tempfile::tempdir_in("/run").expect("tempdir root");
         let path = directory.path().join("helper.sock");
-        fs::write(&path, b"pas un socket").expect("fichier");
+        fs::write(&path, b"pas un socket").expect("file");
         let config: HelperConfig = toml::from_str(&format!(
             "socket_path = {:?}\nsocket_gid = 0\nallowed_uids = [0]\n",
             path
@@ -285,25 +290,25 @@ mod tests {
     #[test]
     fn unauthorized_uid_is_rejected_before_system_or_request_parsing() {
         let unauthorized = if current_uid() == 0 { 1000 } else { 0 };
-        let (client, mut server) = UnixStream::pair().expect("paire");
+        let (client, mut server) = UnixStream::pair().expect("pair");
         let directory = tempfile::tempdir().expect("tempdir");
         let manager =
             WireGuardManager::new(NoSystem, directory.path().join("state.json")).expect("manager");
-        handle_connection(&mut server, &config(unauthorized), &manager).expect("refus");
-        let payload = ipc::read_message(&client).expect("réponse");
+        handle_connection(&mut server, &config(unauthorized), &manager).expect("refusal");
+        let payload = ipc::read_message(&client).expect("response");
         let response: Response = serde_json::from_slice(&payload).expect("JSON");
         assert!(matches!(response, Response::Error { code, .. } if code == "unauthorized"));
     }
 
     #[test]
     fn malformed_json_is_rejected_without_system() {
-        let (mut client, mut server) = UnixStream::pair().expect("paire");
-        client.write_all(b"{json invalide}\n").expect("requête");
+        let (mut client, mut server) = UnixStream::pair().expect("pair");
+        client.write_all(b"{json invalide}\n").expect("request");
         let directory = tempfile::tempdir().expect("tempdir");
         let manager =
             WireGuardManager::new(NoSystem, directory.path().join("state.json")).expect("manager");
-        handle_connection(&mut server, &config(current_uid()), &manager).expect("refus");
-        let payload = ipc::read_message(&client).expect("réponse");
+        handle_connection(&mut server, &config(current_uid()), &manager).expect("refusal");
+        let payload = ipc::read_message(&client).expect("response");
         let response: Response = serde_json::from_slice(&payload).expect("JSON");
         assert!(matches!(response, Response::Error { code, .. } if code == "invalid_request"));
     }

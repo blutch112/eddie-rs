@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::airvpn::files::{read_private_file, write_private_file};
 use crate::error::{Error, Result};
+use crate::{tr, trf};
 
 pub const MAX_CREDENTIALS_BYTES: usize = 4096;
 
@@ -22,7 +23,7 @@ impl fmt::Debug for Credentials {
         formatter
             .debug_struct("Credentials")
             .field("login", &self.login.as_str())
-            .field("password", &"<masqué>")
+            .field("password", &tr!("<masked>"))
             .finish()
     }
 }
@@ -46,11 +47,11 @@ struct CredentialsRef<'a> {
 pub fn write_credentials(path: &Path, login: &str, password: &str) -> Result<()> {
     if login.is_empty() || password.is_empty() {
         return Err(Error::Config(
-            "login et mot de passe doivent être non vides".into(),
+            tr!("login and password must not be empty").into_owned(),
         ));
     }
     let content = toml::to_string(&CredentialsRef { login, password })
-        .map_err(|error| Error::Config(format!("sérialisation des identifiants : {error}")))?;
+        .map_err(|error| Error::Config(trf!("credentials serialization: {0}", error)))?;
     write_private_file(path, content.as_bytes())
 }
 
@@ -59,14 +60,11 @@ pub fn read_credentials(path: &Path) -> Result<Credentials> {
     let parsed: CredentialsFile = toml::from_str(&content).map_err(|_error| {
         // Include no detail from the TOML error: its rendering may contain
         // an excerpt of the offending line, hence the password.
-        Error::Config(format!(
-            "fichier d’identifiants TOML invalide ({})",
-            path.display()
-        ))
+        Error::Config(trf!("invalid TOML credentials file ({0})", path.display()))
     })?;
     if parsed.login.is_empty() || parsed.password.is_empty() {
-        return Err(Error::Config(format!(
-            "login et password doivent être non vides dans {}",
+        return Err(Error::Config(trf!(
+            "login and password must not be empty in {0}",
             path.display()
         )));
     }
@@ -85,8 +83,8 @@ mod tests {
     fn reads_valid_credentials() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("credentials.toml");
-        write_private_file(&path, b"login = \"foo\"\npassword = \"bar\"\n").expect("écriture");
-        let credentials = read_credentials(&path).expect("identifiants");
+        write_private_file(&path, b"login = \"foo\"\npassword = \"bar\"\n").expect("write");
+        let credentials = read_credentials(&path).expect("credentials");
         assert_eq!(credentials.login.as_str(), "foo");
         assert_eq!(credentials.password.as_str(), "bar");
     }
@@ -99,20 +97,20 @@ mod tests {
         };
         let debug = format!("{credentials:?}");
         assert!(!debug.contains("mot-de-passe-secret"));
-        assert!(debug.contains("<masqué>"));
+        assert!(debug.contains("<masked>"));
     }
 
     #[test]
     fn rejects_empty_and_unknown_fields() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("credentials.toml");
-        write_private_file(&path, b"login = \"\"\npassword = \"bar\"\n").expect("écriture");
+        write_private_file(&path, b"login = \"\"\npassword = \"bar\"\n").expect("write");
         assert!(read_credentials(&path).is_err());
         write_private_file(
             &path,
             b"login = \"foo\"\npassword = \"bar\"\nother = \"x\"\n",
         )
-        .expect("écriture");
+        .expect("write");
         assert!(read_credentials(&path).is_err());
     }
 
@@ -124,12 +122,9 @@ mod tests {
             &path,
             b"login = \"foo\"\npassword = \"mot-de-passe-secret\"\nligne invalide ===\n",
         )
-        .expect("écriture");
-        let error = read_credentials(&path).expect_err("TOML invalide");
+        .expect("write");
+        let error = read_credentials(&path).expect_err("invalid TOML");
         let message = error.to_string();
-        assert!(
-            !message.contains("mot-de-passe-secret"),
-            "fuite : {message}"
-        );
+        assert!(!message.contains("mot-de-passe-secret"), "leak: {message}");
     }
 }

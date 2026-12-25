@@ -19,28 +19,28 @@ TARGET_UID="$(id -u "${TARGET_USER}")"
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
-die() { printf '\033[1;31mErreur:\033[0m %s\n' "$*" >&2; exit 1; }
+die() { printf '\033[1;31mError:\033[0m %s\n' "$*" >&2; exit 1; }
 
-[[ "$(uname -s)" == "Linux" ]] || die "Ce script ne supporte que Linux."
-command -v systemctl >/dev/null || die "systemd est requis."
+[[ "$(uname -s)" == "Linux" ]] || die "This script only supports Linux."
+command -v systemctl >/dev/null || die "systemd is required."
 
 SUDO=()
 if [[ "$(id -u)" -ne 0 ]]; then
-    command -v sudo >/dev/null || die "sudo est requis (ou exécutez en root)."
+    command -v sudo >/dev/null || die "sudo is required (or run as root)."
     SUDO=(sudo)
 fi
 
 # --- 1. Binaries: use the release build, or build them with Podman ----------
 if [[ ! -x "${BIN_CLIENT}" || ! -x "${BIN_HELPER}" ]]; then
-    log "Binaires release absents : build dans Podman (aucune installation globale)."
-    command -v podman >/dev/null || die "podman est requis pour builder depuis les sources."
+    log "Release binaries missing: building in Podman (no global installation)."
+    command -v podman >/dev/null || die "podman is required to build from sources."
     "${SCRIPT_DIR}/scripts/podman-build.sh"
 fi
-[[ -x "${BIN_CLIENT}" && -x "${BIN_HELPER}" ]] || die "Binaires introuvables après le build."
+[[ -x "${BIN_CLIENT}" && -x "${BIN_HELPER}" ]] || die "Binaries not found after the build."
 
 # If a SHA256SUMS file sits next to the binaries, verify before installing.
 if [[ -f "${SCRIPT_DIR}/target/release/SHA256SUMS" ]]; then
-    log "Vérification SHA256 des binaires."
+    log "Verifying binary SHA256 checksums."
     (cd "${SCRIPT_DIR}/target/release" && sha256sum -c SHA256SUMS)
 fi
 
@@ -53,13 +53,13 @@ if ! command -v wg >/dev/null; then
     missing+=(wireguard-tools)
 fi
 if [[ "${#missing[@]}" -gt 0 ]]; then
-    warn "Dépendances manquantes : ${missing[*]}"
-    warn "Installez-les avec votre gestionnaire de paquets (ex. : dnf install wireguard-tools iproute2 systemd-resolved)."
-    die "Prérequis non satisfaits."
+    warn "Missing dependencies: ${missing[*]}"
+    warn "Install them with your package manager (e.g. dnf install wireguard-tools iproute2 systemd-resolved)."
+    die "Prerequisites not satisfied."
 fi
 
 # --- 3. Install binaries, group and helper configuration ---------------------
-log "Installation des binaires et du helper (sudo)."
+log "Installing binaries and helper (sudo)."
 "${SUDO[@]}" install -m 0755 "${BIN_CLIENT}" /usr/local/bin/eddie-rs
 "${SUDO[@]}" install -m 0755 "${BIN_HELPER}" /usr/local/sbin/eddie-rs-helper
 "${SUDO[@]}" install -d -m 0755 /etc/eddie-rs
@@ -68,12 +68,12 @@ log "Installation des binaires et du helper (sudo)."
 
 if [[ ! -f /etc/eddie-rs/helper.toml ]]; then
     GID="$(getent group eddie-rs | cut -d: -f3)"
-    log "Création de /etc/eddie-rs/helper.toml (GID ${GID}, UID ${TARGET_UID})."
+    log "Creating /etc/eddie-rs/helper.toml (GID ${GID}, UID ${TARGET_UID})."
     printf 'socket_path = "/run/eddie-rs/helper.sock"\nsocket_gid = %s\nallowed_uids = [%s]\n' \
         "${GID}" "${TARGET_UID}" | "${SUDO[@]}" tee /etc/eddie-rs/helper.toml >/dev/null
     "${SUDO[@]}" chmod 644 /etc/eddie-rs/helper.toml
 else
-    log "/etc/eddie-rs/helper.toml existe déjà : conservation."
+    log "/etc/eddie-rs/helper.toml already exists: keeping it."
 fi
 
 "${SUDO[@]}" install -m 0644 "${SERVICE_FILE}" /etc/systemd/system/eddie-rs-helper.service
@@ -81,13 +81,13 @@ fi
 "${SUDO[@]}" systemctl enable --now eddie-rs-helper.service
 
 # --- 4. Shell completions ----------------------------------------------------
-log "Installation des completions (bash, zsh, fish) lorsque les répertoires existent."
-[[ -d /usr/share/bash-completion/completions ]] && \
-    /usr/local/bin/eddie-rs completions bash | "${SUDO[@]}" tee /usr/share/bash-completion/completions/eddie-rs >/dev/null
-[[ -d /usr/share/zsh/site-functions ]] && \
-    /usr/local/bin/eddie-rs completions zsh | "${SUDO[@]}" tee /usr/share/zsh/site-functions/_eddie-rs >/dev/null
-[[ -d /usr/share/fish/vendor_completions.d ]] && \
-    /usr/local/bin/eddie-rs completions fish | "${SUDO[@]}" tee /usr/share/fish/vendor_completions.d/eddie-rs.fish >/dev/null
+# Uses the CLI's own installer, which probes distribution-specific target
+# directories. A missing directory only skips that shell.
+log "Installing shell completions (bash, zsh, fish) when target directories exist."
+for shell in bash zsh fish; do
+    "${SUDO[@]}" /usr/local/bin/eddie-rs completions "${shell}" --install || \
+        warn "No completion directory for ${shell}: skipped (user install: eddie-rs completions ${shell} --install --user)."
+done
 
 # --- 5. User configuration ---------------------------------------------------
 USER_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/eddie-rs"
@@ -106,15 +106,16 @@ cat <<EOF
 
 
 
-Installation terminée.
+Installation complete.
 
-Prochaines étapes :
-  1. Reconnectez votre session pour prendre en compte le groupe eddie-rs.
-  2. Configurez vos identifiants :  eddie-rs init
-     (ou éditez ${USER_CONFIG_DIR}/airvpn-credentials.toml puis chmod 600)
-  3. Authentifiez-vous :            eddie-rs login
-  4. Listez les serveurs :          eddie-rs servers
-  5. Connectez-vous :               eddie-rs connect <serveur> --key <clé> --keep-lan
+Next steps:
+  1. Reconnect your session to pick up the eddie-rs group.
+  2. Configure your credentials:   eddie-rs init
+     (or edit ${USER_CONFIG_DIR}/airvpn-credentials.toml then chmod 600)
+  3. Authenticate:                 eddie-rs login
+  4. Choose your default key:      eddie-rs profiles default <key>
+  5. Connect (fastest server):     eddie-rs connect
+     (or a specific one:           eddie-rs connect <server> --keep-lan)
 
-État du helper : $("${SUDO[@]}" systemctl is-active eddie-rs-helper.service)
+Helper state: $("${SUDO[@]}" systemctl is-active eddie-rs-helper.service)
 EOF

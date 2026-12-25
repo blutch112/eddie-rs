@@ -28,7 +28,7 @@ mod fixtures;
 
 pub use build::{build_profile, ConnectOptions, IpLayer, DEFAULT_PERSISTENT_KEEPALIVE};
 pub use cache::Cache;
-pub use config::Config;
+pub use config::{set_default_key, Config};
 pub use credentials::{read_credentials, write_credentials, Credentials};
 pub use manifest::{
     check_envelope, parse_manifest, parse_user, Manifest, Mode, Server, UserData, UserKey,
@@ -41,6 +41,7 @@ use rsa::RsaPublicKey;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Error, Result};
+use crate::{tr, trf};
 
 /// Bootstrap URLs shipped with Eddie (`resources/providers/AirVPN.json`).
 pub const DEFAULT_BOOTSTRAP_URLS: [&str; 6] = [
@@ -115,8 +116,8 @@ impl<T: Transport> AirVpnClient<T> {
         let document = manifest::parse_xml(&xml)?;
         let root = document.root_element();
         if root.tag_name().name() != "connect" {
-            return Err(Error::AirVpn(format!(
-                "réponse act=connect inattendue (racine <{}>)",
+            return Err(Error::AirVpn(trf!(
+                "unexpected act=connect response (root <{0}>)",
                 root.tag_name().name()
             )));
         }
@@ -151,12 +152,13 @@ impl<T: Transport> AirVpnClient<T> {
         }
         if attempted == 0 {
             return Err(Error::AirVpn(
-                "aucune URL bootstrap utilisable (require_tls impose https://)".into(),
+                tr!("no usable bootstrap URL (require_tls demands https://)").into_owned(),
             ));
         }
-        Err(Error::AirVpn(format!(
-            "échec sur les {attempted} serveur(s) bootstrap contacté(s) ; dernière erreur : {}",
-            last_error.unwrap_or_else(|| "inconnue".into())
+        Err(Error::AirVpn(trf!(
+            "failure on the {0} bootstrap server(s) contacted; last error: {1}",
+            attempted,
+            last_error.unwrap_or_else(|| tr!("unknown").into_owned())
         )))
     }
 
@@ -363,12 +365,12 @@ mod tests {
                 .map_err(|_| Error::AirVpn("d Base64 invalide".into()))?;
             let decrypted = crypto::decrypt_response(&session, &encrypted)?;
             let request_params = crypto::decode_assoc(decrypted.as_bytes())?;
-            self.requests.lock().expect("verrou").push(request_params);
+            self.requests.lock().expect("lock").push(request_params);
 
             if self.fail {
                 return Err(Error::AirVpn("échec simulé du mock".into()));
             }
-            let response = self.response_xml.lock().expect("verrou").clone();
+            let response = self.response_xml.lock().expect("lock").clone();
             Ok(crypto::encrypt_raw(&session, response.as_bytes()).to_vec())
         }
     }
@@ -394,10 +396,10 @@ mod tests {
         let client = AirVpnClient::new(mock, config).expect("client");
 
         let xml = client.login(&credentials()).expect("login");
-        let user = parse_user(&xml).expect("utilisateur parsé");
+        let user = parse_user(&xml).expect("parsed user");
         assert_eq!(user.login, "utilisateur-test");
 
-        let requests = requests.lock().expect("verrou");
+        let requests = requests.lock().expect("lock");
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
         assert_eq!(param(request, "act"), Some(b"user".as_slice()));
@@ -429,10 +431,10 @@ mod tests {
         let xml = client
             .refresh_manifest(&credentials(), 42)
             .expect("manifest");
-        let manifest = parse_manifest(&xml).expect("manifest parsé");
+        let manifest = parse_manifest(&xml).expect("parsed manifest");
         assert!(manifest.server("Aldebaran").is_some());
         {
-            let requests = requests.lock().expect("verrou");
+            let requests = requests.lock().expect("lock");
             let request = &requests[0];
             assert_eq!(param(request, "act"), Some(b"manifest".as_slice()));
             assert_eq!(param(request, "ts"), Some(b"42".as_slice()));
@@ -440,30 +442,30 @@ mod tests {
 
         response
             .lock()
-            .expect("verrou")
+            .expect("lock")
             .replace_range(.., "<connect/>");
         assert_eq!(
             client
                 .authorize_connect(&credentials(), "Aldebaran")
-                .expect("autorisation"),
+                .expect("authorization"),
             ConnectAuthorization::Granted
         );
 
-        response.lock().expect("verrou").replace_range(
+        response.lock().expect("lock").replace_range(
             ..,
             "<connect message=\"trop de connexions\" message_action=\"stop\"/>",
         );
         assert_eq!(
             client
                 .authorize_connect(&credentials(), "Aldebaran")
-                .expect("autorisation"),
+                .expect("authorization"),
             ConnectAuthorization::Denied {
                 message: "trop de connexions".to_string(),
                 action: Some("stop".to_string())
             }
         );
-        let requests = requests.lock().expect("verrou");
-        let last = requests.last().expect("requête connect");
+        let requests = requests.lock().expect("lock");
+        let last = requests.last().expect("connect request");
         assert_eq!(param(last, "act"), Some(b"connect".as_slice()));
         assert_eq!(param(last, "server"), Some(b"Aldebaran".as_slice()));
     }
@@ -474,9 +476,9 @@ mod tests {
         let (mock, _response, requests) = MockTransport::new("<manifest error=\"denied\"/>");
         let config = mock.config(&["http://a.local", "http://b.local"]);
         let client = AirVpnClient::new(mock, config).expect("client");
-        let error = client.login(&credentials()).expect_err("erreur attendue");
-        assert!(error.to_string().contains("2 serveur(s) bootstrap"));
-        assert_eq!(requests.lock().expect("verrou").len(), 2);
+        let error = client.login(&credentials()).expect_err("expected error");
+        assert!(error.to_string().contains("2 bootstrap server(s)"));
+        assert_eq!(requests.lock().expect("lock").len(), 2);
 
         // Transport failing on the first URL, success on the second:
         // the single mock fails everywhere, hence the final error.
@@ -493,9 +495,9 @@ mod tests {
         let mut config = mock.config(&["http://mock.local"]);
         config.require_tls = true;
         let client = AirVpnClient::new(mock, config).expect("client");
-        let error = client.login(&credentials()).expect_err("http refusé");
+        let error = client.login(&credentials()).expect_err("http refused");
         assert!(error.to_string().contains("require_tls"));
-        assert!(requests.lock().expect("verrou").is_empty());
+        assert!(requests.lock().expect("lock").is_empty());
     }
 
     #[test]
@@ -508,7 +510,7 @@ mod tests {
             .transport
             .response_xml
             .lock()
-            .expect("verrou")
+            .expect("lock")
             .replace_range(.., "<user><keys>");
         assert!(client.login(&credentials()).is_err());
     }
@@ -520,19 +522,19 @@ mod tests {
         let client = AirVpnClient::new(mock, config).expect("client");
         response
             .lock()
-            .expect("verrou")
+            .expect("lock")
             .replace_range(.., "<user login=\"x\"/>");
         let error = client
             .authorize_connect(&credentials(), "Aldebaran")
-            .expect_err("racine inattendue refusée");
-        assert!(error.to_string().contains("inattendue"));
+            .expect_err("unexpected root refused");
+        assert!(error.to_string().contains("unexpected"));
     }
 
     #[test]
     fn percent_round_trip() {
         let encoded = percent_encode("a+b/c=d%e");
         assert_eq!(encoded, "a%2Bb%2Fc%3Dd%25e");
-        assert_eq!(percent_decode(&encoded).expect("décodage"), b"a+b/c=d%e");
+        assert_eq!(percent_decode(&encoded).expect("decoding"), b"a+b/c=d%e");
         assert!(percent_decode("%2").is_err());
         assert!(percent_decode("%ZZ").is_err());
     }

@@ -16,6 +16,7 @@ use crate::airvpn::crypto::{self, AIRVPN_RSA_EXPONENT_B64, AIRVPN_RSA_MODULUS_B6
 use crate::airvpn::files::read_config_file;
 use crate::airvpn::DEFAULT_BOOTSTRAP_URLS;
 use crate::error::{Error, Result};
+use crate::{tr, trf};
 
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 20;
@@ -77,17 +78,18 @@ impl Config {
                 return Self::from_file(FileConfig::default(), base)
             }
             Err(error) => {
-                return Err(Error::Config(format!(
-                    "lecture de {} impossible : {error}",
-                    path.display()
+                return Err(Error::Config(trf!(
+                    "cannot read {0}: {1}",
+                    path.display(),
+                    error
                 )))
             }
         }
         let content = read_config_file(path, MAX_CONFIG_BYTES)?;
         let file: FileConfig = toml::from_str(&content).map_err(|error| {
             // message() alone, without the full rendering that quotes the source line.
-            Error::Config(format!(
-                "configuration {} invalide : {}",
+            Error::Config(trf!(
+                "invalid configuration {0}: {1}",
                 path.display(),
                 error.message()
             ))
@@ -101,7 +103,7 @@ impl Config {
             (None, None) => (None, None),
             _ => {
                 return Err(Error::Config(
-                    "rsa_modulus et rsa_exponent doivent être définis ensemble".into(),
+                    tr!("rsa_modulus and rsa_exponent must be set together").into_owned(),
                 ))
             }
         };
@@ -124,7 +126,9 @@ impl Config {
                 .collect()
         });
         if bootstrap_urls.is_empty() {
-            return Err(Error::Config("bootstrap_urls ne peut pas être vide".into()));
+            return Err(Error::Config(
+                tr!("bootstrap_urls cannot be empty").into_owned(),
+            ));
         }
         for url in &bootstrap_urls {
             crate::airvpn::transport::check_url_scheme(url)?;
@@ -176,6 +180,34 @@ impl Config {
     }
 }
 
+/// Sets (or clears, when `key` is `None`) the default WireGuard key in the
+/// configuration file, preserving all other settings and comments.
+/// The file is rewritten with the same protections as the credentials:
+/// mode 0600, no symlink following, atomic rename.
+pub fn set_default_key(path: &Path, key: Option<&str>) -> Result<()> {
+    let content = match fs::symlink_metadata(path) {
+        Ok(_) => read_config_file(path, MAX_CONFIG_BYTES).map(|content| content.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(Error::Config(trf!(
+                "cannot inspect {0}: {1}",
+                path.display(),
+                error
+            )))
+        }
+    };
+    let mut document = content
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| Error::Config(trf!("invalid TOML in {0}: {1}", path.display(), error)))?;
+    match key {
+        Some(key) => document["key"] = toml_edit::value(key),
+        None => {
+            document.remove("key");
+        }
+    }
+    crate::airvpn::files::write_private_file(path, document.to_string().as_bytes())
+}
+
 #[cfg(test)]
 impl Config {
     /// Direct configuration for tests with mock (mock's RSA-4096 key).
@@ -212,7 +244,7 @@ mod tests {
     fn defaults_are_safe() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("airvpn.toml");
-        let config = Config::load(&path).expect("défauts");
+        let config = Config::load(&path).expect("defaults");
         assert!(!config.require_tls);
         assert!(!config.skip_connect_check);
         assert_eq!(config.bootstrap_urls.len(), DEFAULT_BOOTSTRAP_URLS.len());
@@ -221,24 +253,24 @@ mod tests {
             config.credentials_file,
             directory.path().join("airvpn-credentials.toml")
         );
-        assert_eq!(config.public_key().expect("clé").size(), 512);
+        assert_eq!(config.public_key().expect("key").size(), 512);
     }
 
     #[test]
     fn rejects_unknown_fields_and_bad_urls() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("airvpn.toml");
-        fs::write(&path, "inconnu = true\n").expect("écriture");
+        fs::write(&path, "inconnu = true\n").expect("write");
         assert!(Config::load(&path).is_err());
-        fs::write(&path, "bootstrap_urls = [\"ftp://example.com\"]\n").expect("écriture");
+        fs::write(&path, "bootstrap_urls = [\"ftp://example.com\"]\n").expect("write");
         assert!(Config::load(&path).is_err());
-        fs::write(&path, "rsa_modulus = \"AAAA\"\n").expect("écriture");
+        fs::write(&path, "rsa_modulus = \"AAAA\"\n").expect("write");
         assert!(Config::load(&path).is_err());
         // The old automatic rotation option has been removed.
-        fs::write(&path, "allow_manifest_key_rotation = true\n").expect("écriture");
+        fs::write(&path, "allow_manifest_key_rotation = true\n").expect("write");
         assert!(Config::load(&path).is_err());
-        fs::write(&path, "entry_ip_layer = \"ipv6-only\"\nmtu = 1320\n").expect("écriture");
-        let config = Config::load(&path).expect("configuration valide");
+        fs::write(&path, "entry_ip_layer = \"ipv6-only\"\nmtu = 1320\n").expect("write");
+        let config = Config::load(&path).expect("valid configuration");
         assert_eq!(config.entry_ip_layer, IpLayer::Ipv6Only);
         assert_eq!(config.mtu, Some(1320));
     }
@@ -249,13 +281,13 @@ mod tests {
 
         let directory = tempfile::tempdir().expect("tempdir");
         let target = directory.path().join("cible.toml");
-        fs::write(&target, "").expect("écriture");
+        fs::write(&target, "").expect("write");
         let link = directory.path().join("airvpn.toml");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
         assert!(Config::load(&link).is_err());
 
-        fs::remove_file(&link).expect("suppression");
-        fs::write(&link, "").expect("écriture");
+        fs::remove_file(&link).expect("removal");
+        fs::write(&link, "").expect("write");
         fs::set_permissions(&link, fs::Permissions::from_mode(0o666)).expect("chmod");
         assert!(Config::load(&link).is_err());
     }

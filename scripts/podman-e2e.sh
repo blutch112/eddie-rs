@@ -13,7 +13,7 @@ podman run --rm \
     "${IMAGE}" \
     cargo build
 
-# Namespace réseau neuf et jetable : aucune interface de l’hôte n’est modifiée.
+# Fresh disposable network namespace: no host interface is modified.
 podman run --rm \
     --cap-add NET_ADMIN \
     --cap-add NET_RAW \

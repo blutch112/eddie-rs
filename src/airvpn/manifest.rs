@@ -13,6 +13,7 @@ use roxmltree::{Document, Node, ParsingOptions};
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
+use crate::{tr, trf};
 
 /// XML node limit per document (protection against memory exhaustion).
 pub const MAX_XML_NODES: u32 = 200_000;
@@ -44,6 +45,11 @@ pub struct Server {
     pub support_ipv4: Option<bool>,
     pub support_ipv6: Option<bool>,
     pub warning_closed: String,
+    /// Current user count, used only as a load heuristic for automatic
+    /// server selection when latency probing is unavailable.
+    pub users: Option<u64>,
+    /// AirVPN base score, used as a secondary load heuristic.
+    pub scorebase: Option<i64>,
 }
 
 impl Server {
@@ -106,11 +112,8 @@ impl Manifest {
             return Ok(());
         }
         Err(Error::AirVpn(
-            "le manifest distant propose une clé RSA différente de celle épinglée : \
-             possible interception du bootstrap ou rotation légitime non configurée. \
-             Requête refusée. Si AirVPN a officiellement changé de clé, mettez à jour \
-             rsa_modulus/rsa_exponent dans la configuration (rotation manuelle)."
-                .into(),
+            tr!("the remote manifest proposes an RSA key different from the pinned one: possible bootstrap interception or unconfigured legitimate rotation. Request refused. If AirVPN has officially changed keys, update rsa_modulus/rsa_exponent in the configuration (manual rotation)")
+                .into_owned(),
         ))
     }
 
@@ -134,6 +137,8 @@ impl Manifest {
 pub struct UserData {
     pub login: String,
     pub ts: i64,
+    /// Subscription expiration date, as reported by AirVPN (display only).
+    pub expirationdate: Option<String>,
     pub wg_public_key: String,
     pub keys: Vec<UserKey>,
 }
@@ -154,10 +159,10 @@ impl fmt::Debug for UserKey {
         formatter
             .debug_struct("UserKey")
             .field("name", &self.name)
-            .field("private_key", &"<masqué>")
+            .field("private_key", &tr!("<masked>"))
             .field(
                 "preshared_key",
-                &self.preshared_key.as_ref().map(|_| "<masqué>"),
+                &self.preshared_key.as_ref().map(|_| tr!("<masked>")),
             )
             .field("ipv4", &self.ipv4)
             .field("ipv6", &self.ipv6)
@@ -186,7 +191,7 @@ impl UserData {
     pub fn select_key(&self, name: Option<&str>) -> Result<&UserKey> {
         if self.keys.is_empty() {
             return Err(Error::AirVpn(
-                "aucune clé WireGuard dans le nœud utilisateur ; relancez « airvpn login »".into(),
+                tr!("no WireGuard key in the user node; run 'eddie-rs login' again").into_owned(),
             ));
         }
         if let Some(name) = name {
@@ -194,9 +199,7 @@ impl UserData {
                 .keys
                 .iter()
                 .find(|key| key.name == name)
-                .ok_or_else(|| {
-                    Error::AirVpn(format!("clé « {name} » absente du nœud utilisateur"))
-                });
+                .ok_or_else(|| Error::AirVpn(trf!("key '{0}' absent from the user node", name)));
         }
         if let Some(default) = self.keys.iter().find(|key| key.name == "Default") {
             return Ok(default);
@@ -204,8 +207,8 @@ impl UserData {
         if self.keys.len() == 1 {
             return Ok(&self.keys[0]);
         }
-        Err(Error::AirVpn(format!(
-            "plusieurs clés sans « Default » : précisez --key ({})",
+        Err(Error::AirVpn(trf!(
+            "multiple keys without 'Default': specify --key ({0})",
             self.keys
                 .iter()
                 .map(|key| key.name.as_str())
@@ -219,8 +222,8 @@ pub fn parse_manifest(xml: &str) -> Result<Manifest> {
     let document = parse_xml(xml)?;
     let root = document.root_element();
     if root.tag_name().name() != "manifest" {
-        return Err(Error::AirVpn(format!(
-            "racine XML inattendue pour un manifest : <{}>",
+        return Err(Error::AirVpn(trf!(
+            "unexpected XML root for a manifest: <{0}>",
             root.tag_name().name()
         )));
     }
@@ -259,6 +262,11 @@ pub fn parse_manifest(xml: &str) -> Result<Manifest> {
                 warning_closed: effective_attr(node, group, "warning_closed")
                     .unwrap_or("")
                     .to_string(),
+                // Heuristic-only fields: an absent or invalid value must not
+                // make the server unusable, hence the tolerant parsing.
+                users: effective_attr(node, group, "users").and_then(|value| value.parse().ok()),
+                scorebase: effective_attr(node, group, "scorebase")
+                    .and_then(|value| value.parse().ok()),
             });
         }
     }
@@ -277,12 +285,12 @@ pub fn parse_manifest(xml: &str) -> Result<Manifest> {
                     .attribute("port")
                     .unwrap_or("0")
                     .parse()
-                    .map_err(|_| Error::AirVpn("port de mode invalide".into()))?,
+                    .map_err(|_| Error::AirVpn(tr!("invalid mode port").into_owned()))?,
                 entry_index: node
                     .attribute("entry_index")
                     .unwrap_or("0")
                     .parse()
-                    .map_err(|_| Error::AirVpn("entry_index de mode invalide".into()))?,
+                    .map_err(|_| Error::AirVpn(tr!("invalid mode entry_index").into_owned()))?,
             });
         }
     }
@@ -302,16 +310,17 @@ pub fn parse_user(xml: &str) -> Result<UserData> {
     let document = parse_xml(xml)?;
     let root = document.root_element();
     if root.tag_name().name() != "user" {
-        return Err(Error::AirVpn(format!(
-            "racine XML inattendue pour un utilisateur : <{}>",
+        return Err(Error::AirVpn(trf!(
+            "unexpected XML root for a user: <{0}>",
             root.tag_name().name()
         )));
     }
     check_error_attribute(root)?;
     if let Some(message) = root.attribute("message") {
         if !message.is_empty() {
-            return Err(Error::AirVpn(format!(
-                "authentification refusée par AirVPN : {message}"
+            return Err(Error::AirVpn(trf!(
+                "authentication refused by AirVPN: {0}",
+                message
             )));
         }
     }
@@ -323,12 +332,13 @@ pub fn parse_user(xml: &str) -> Result<UserData> {
         for node in children_named(keys_node, "key") {
             let name = required_attr(node, "name")?.to_string();
             if keys.iter().any(|key| key.name == name) {
-                return Err(Error::AirVpn(format!("clé dupliquée « {name} »")));
+                return Err(Error::AirVpn(trf!("duplicate key '{0}'", name)));
             }
             let private_key = node.attribute("wg_private_key").unwrap_or("");
             if private_key.is_empty() {
-                return Err(Error::AirVpn(format!(
-                    "clé « {name} » sans wg_private_key dans la réponse AirVPN"
+                return Err(Error::AirVpn(trf!(
+                    "key '{0}' without wg_private_key in the AirVPN response",
+                    name
                 )));
             }
             keys.push(UserKey {
@@ -345,13 +355,14 @@ pub fn parse_user(xml: &str) -> Result<UserData> {
     }
     if keys.is_empty() {
         return Err(Error::AirVpn(
-            "aucune clé dans la réponse AirVPN (act=user)".into(),
+            tr!("no key in the AirVPN response (act=user)").into_owned(),
         ));
     }
 
     Ok(UserData {
         login,
         ts: parse_i64_attr(root, "ts", 0)?,
+        expirationdate: non_empty_attr(root, "expirationdate").map(str::to_string),
         wg_public_key,
         keys,
     })
@@ -371,7 +382,7 @@ pub(crate) fn parse_xml(xml: &str) -> Result<Document<'_>> {
         nodes_limit: MAX_XML_NODES,
     };
     let document = Document::parse_with_options(xml, options)
-        .map_err(|error| Error::AirVpn(format!("XML invalide : {error}")))?;
+        .map_err(|error| Error::AirVpn(trf!("invalid XML: {0}", error)))?;
     check_depth(document.root_element())?;
     Ok(document)
 }
@@ -382,8 +393,9 @@ fn check_depth(root: Node<'_, '_>) -> Result<()> {
     let mut stack = vec![(root, 1_usize)];
     while let Some((node, depth)) = stack.pop() {
         if depth > MAX_XML_DEPTH {
-            return Err(Error::AirVpn(format!(
-                "XML trop imbriqué (profondeur maximale {MAX_XML_DEPTH})"
+            return Err(Error::AirVpn(trf!(
+                "XML too deeply nested (maximum depth {0})",
+                MAX_XML_DEPTH
             )));
         }
         for child in node.children().filter(|node| node.is_element()) {
@@ -396,8 +408,9 @@ fn check_depth(root: Node<'_, '_>) -> Result<()> {
 fn check_error_attribute(root: Node<'_, '_>) -> Result<()> {
     if let Some(error) = root.attribute("error") {
         if !error.is_empty() {
-            return Err(Error::AirVpn(format!(
-                "erreur renvoyée par le serveur AirVPN : {error}"
+            return Err(Error::AirVpn(trf!(
+                "error returned by the AirVPN server: {0}",
+                error
             )));
         }
     }
@@ -420,7 +433,7 @@ fn children_named<'a, 'input>(
 fn required_attr<'a>(node: Node<'a, '_>, name: &str) -> Result<&'a str> {
     node.attribute(name)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| Error::AirVpn(format!("attribut « {name} » absent ou vide")))
+        .ok_or_else(|| Error::AirVpn(trf!("attribute '{0}' missing or empty", name)))
 }
 
 fn non_empty_attr<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
@@ -442,7 +455,7 @@ fn parse_i64_attr(node: Node<'_, '_>, name: &str, default: i64) -> Result<i64> {
     match node.attribute(name) {
         Some(value) => value
             .parse()
-            .map_err(|_| Error::AirVpn(format!("attribut « {name} » non numérique"))),
+            .map_err(|_| Error::AirVpn(trf!("attribute '{0}' is not numeric", name))),
         None => Ok(default),
     }
 }
@@ -464,8 +477,9 @@ fn parse_ip_list(value: &str) -> Result<Vec<IpAddr>> {
             continue;
         }
         let ip = item.parse::<IpAddr>().map_err(|_| {
-            Error::AirVpn(format!(
-                "entrée ips_entry non numérique « {item} » (seules les IP sont acceptées)"
+            Error::AirVpn(trf!(
+                "non-numeric ips_entry entry '{0}' (only IPs are accepted)",
+                item
             ))
         })?;
         output.push(ip);
@@ -485,7 +499,7 @@ mod tests {
         assert_eq!(manifest.time, 1_700_000_000);
         assert_eq!(manifest.servers.len(), 4);
 
-        let aldebaran = manifest.server("Aldebaran").expect("serveur");
+        let aldebaran = manifest.server("Aldebaran").expect("server");
         // Attributes inherited from the "eu" group.
         assert_eq!(aldebaran.country_code, "fr");
         assert_eq!(aldebaran.location, "Paris");
@@ -497,18 +511,18 @@ mod tests {
         assert!(aldebaran.entry_error.is_none());
 
         // Server attribute takes priority over the group.
-        let direct = manifest.server("Direct").expect("serveur");
+        let direct = manifest.server("Direct").expect("server");
         assert_eq!(direct.country_code, "nl");
         assert_eq!(direct.ips_entry.len(), 1);
         assert_eq!(direct.support_ipv6, Some(false));
 
         // Empty ips_entry at server level: no fallback to the group.
-        let sans_ip = manifest.server("SansIP").expect("serveur");
+        let sans_ip = manifest.server("SansIP").expect("server");
         assert!(sans_ip.ips_entry.is_empty());
         assert!(sans_ip.entry_error.is_none());
 
         let modes = manifest.wireguard_modes();
-        assert_eq!(modes.len(), 2, "le mode OpenVPN est exclu");
+        assert_eq!(modes.len(), 2, "the OpenVPN mode is excluded");
         assert_eq!(modes[0].port, 1637);
         assert_eq!(modes[1].entry_index, 1);
     }
@@ -517,7 +531,7 @@ mod tests {
     fn rejects_malformed_manifest_and_error_attribute() {
         assert!(parse_manifest("<manifest>").is_err());
         assert!(parse_manifest("<user/>").is_err());
-        let error = parse_manifest("<manifest error=\"denied\"/>").expect_err("erreur serveur");
+        let error = parse_manifest("<manifest error=\"denied\"/>").expect_err("server error");
         assert!(error.to_string().contains("denied"));
         let missing_name = fixtures::manifest_xml().replace(" name=\"Aldebaran\"", "");
         assert!(parse_manifest(&missing_name).is_err());
@@ -532,14 +546,14 @@ mod tests {
             "ips_entry=\"192.0.2.10,192.0.2.11,2001:db8::10\"",
             "ips_entry=\"192.0.2.10,serveur.example.com,2001:db8::10\"",
         );
-        let manifest = parse_manifest(&xml).expect("manifest parsé");
-        let aldebaran = manifest.server("Aldebaran").expect("serveur");
+        let manifest = parse_manifest(&xml).expect("parsed manifest");
+        let aldebaran = manifest.server("Aldebaran").expect("server");
         assert!(aldebaran.ips_entry.is_empty());
-        let error = aldebaran.entry_error.as_ref().expect("erreur d'entrée");
+        let error = aldebaran.entry_error.as_ref().expect("entry error");
         assert!(error.contains("serveur.example.com"));
         // The other servers are not affected.
         assert_eq!(
-            manifest.server("Direct").expect("serveur").ips_entry.len(),
+            manifest.server("Direct").expect("server").ips_entry.len(),
             1
         );
     }
@@ -553,22 +567,22 @@ mod tests {
                 crate::airvpn::crypto::AIRVPN_RSA_MODULUS_B64,
                 crate::airvpn::crypto::AIRVPN_RSA_EXPONENT_B64,
             )
-            .expect("même clé");
+            .expect("same key");
         let error = manifest
             .check_rsa_rotation("AUTRE_CLE", "AQAB")
-            .expect_err("rotation refusée");
-        assert!(error.to_string().contains("clé RSA"));
+            .expect_err("rotation refused");
+        assert!(error.to_string().contains("RSA key"));
     }
 
     #[test]
     fn parses_user_and_selects_keys() {
         let xml = fixtures::user_xml();
-        let user = parse_user(&xml).expect("utilisateur");
+        let user = parse_user(&xml).expect("user");
         assert_eq!(user.login, "utilisateur-test");
         assert_eq!(user.keys.len(), 2);
-        assert_eq!(user.select_key(None).expect("défaut").name, "Default");
+        assert_eq!(user.select_key(None).expect("default").name, "Default");
         assert_eq!(
-            user.select_key(Some("Secondaire")).expect("nommée").name,
+            user.select_key(Some("Secondaire")).expect("named").name,
             "Secondaire"
         );
         assert!(user.select_key(Some("Absente")).is_err());
@@ -587,16 +601,16 @@ mod tests {
             fixtures::public_key_b64(),
             fixtures::key_xml("Unique")
         );
-        let user = parse_user(&single).expect("utilisateur");
-        assert_eq!(user.select_key(None).expect("clé unique").name, "Unique");
+        let user = parse_user(&single).expect("user");
+        assert_eq!(user.select_key(None).expect("unique key").name, "Unique");
 
         let multiple = fixtures::user_xml().replace("name=\"Default\"", "name=\"Autre\"");
-        let user = parse_user(&multiple).expect("utilisateur");
-        let error = user.select_key(None).expect_err("choix requis");
+        let user = parse_user(&multiple).expect("user");
+        let error = user.select_key(None).expect_err("choice required");
         assert!(error.to_string().contains("--key"));
         assert_eq!(
             user.select_key(Some("Autre"))
-                .expect("choix explicite")
+                .expect("explicit choice")
                 .name,
             "Autre"
         );
@@ -609,7 +623,7 @@ mod tests {
             "<user login=\"x\" message=\"identifiants invalides\"><keys>{}</keys></user>",
             fixtures::key_xml("Default")
         );
-        let error = parse_user(&message).expect_err("message fatal");
+        let error = parse_user(&message).expect_err("fatal message");
         assert!(error.to_string().contains("identifiants invalides"));
         let no_private = "<user login=\"x\"><keys><key name=\"Default\"/></keys></user>";
         assert!(parse_user(no_private).is_err());
@@ -618,8 +632,8 @@ mod tests {
             fixtures::key_xml("Default"),
             fixtures::key_xml("Default")
         );
-        let error = parse_user(&duplicate).expect_err("doublon refusé");
-        assert!(error.to_string().contains("dupliquée"));
+        let error = parse_user(&duplicate).expect_err("duplicate refused");
+        assert!(error.to_string().contains("duplicate key"));
     }
 
     #[test]
@@ -640,9 +654,9 @@ mod tests {
         // Extreme values: no panic and no wrapping.
         manifest.next_update = i64::MAX;
         manifest.time = i64::MIN;
-        assert!(!manifest.is_stale(0), "délai immense : pas périmé");
+        assert!(!manifest.is_stale(0), "immense delay: not stale");
         manifest.next_update = 60;
-        assert!(manifest.is_stale(0), "horodatage très ancien : périmé");
+        assert!(manifest.is_stale(0), "very old timestamp: stale");
         manifest.time = i64::MAX;
         assert!(!manifest.is_stale(i64::MIN));
     }
@@ -658,7 +672,7 @@ mod tests {
             xml.push_str("</x>");
         }
         xml.push_str("</manifest>");
-        let error = parse_manifest(&xml).expect_err("profondeur refusée");
-        assert!(error.to_string().contains("imbriqué"));
+        let error = parse_manifest(&xml).expect_err("depth refused");
+        assert!(error.to_string().contains("nested"));
     }
 }

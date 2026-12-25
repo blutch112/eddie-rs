@@ -9,6 +9,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
+use crate::trf;
 
 pub trait Transport {
     fn post_form(
@@ -63,18 +64,20 @@ impl Transport for HttpTransport {
                 // explicitly to never treat a redirect as
                 // an API response.
                 if response.status() != 200 {
-                    return Err(Error::AirVpn(format!(
-                        "le serveur bootstrap a répondu HTTP {}",
+                    return Err(Error::AirVpn(trf!(
+                        "the bootstrap server answered HTTP {0}",
                         response.status()
                     )));
                 }
                 read_limited(response, max_response_bytes)
             }
-            Err(ureq::Error::Status(code, _)) => Err(Error::AirVpn(format!(
-                "le serveur bootstrap a répondu HTTP {code}"
+            Err(ureq::Error::Status(code, _)) => Err(Error::AirVpn(trf!(
+                "the bootstrap server answered HTTP {0}",
+                code
             ))),
-            Err(ureq::Error::Transport(transport)) => Err(Error::AirVpn(format!(
-                "contact du serveur bootstrap impossible : {transport}"
+            Err(ureq::Error::Transport(transport)) => Err(Error::AirVpn(trf!(
+                "cannot contact the bootstrap server: {0}",
+                transport
             ))),
         }
     }
@@ -84,8 +87,9 @@ pub fn check_url_scheme(url: &str) -> Result<()> {
     if url.starts_with("https://") || url.starts_with("http://") {
         Ok(())
     } else {
-        Err(Error::Config(format!(
-            "URL bootstrap non supportée (http/https uniquement) : {url}"
+        Err(Error::Config(trf!(
+            "unsupported bootstrap URL (http/https only): {0}",
+            url
         )))
     }
 }
@@ -97,8 +101,9 @@ fn read_limited(response: ureq::Response, max_response_bytes: usize) -> Result<V
         .take(max_response_bytes as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > max_response_bytes {
-        return Err(Error::AirVpn(format!(
-            "réponse trop volumineuse (limite {max_response_bytes} octets)"
+        return Err(Error::AirVpn(trf!(
+            "response too large (limit {0} bytes)",
+            max_response_bytes
         )));
     }
     Ok(bytes)
@@ -126,7 +131,7 @@ mod tests {
             let mut content_length = 0_usize;
             loop {
                 let mut line = String::new();
-                reader.read_line(&mut line).expect("ligne");
+                reader.read_line(&mut line).expect("line");
                 if line == "\r\n" || line.is_empty() {
                     break;
                 }
@@ -136,11 +141,11 @@ mod tests {
                 received.extend_from_slice(line.as_bytes());
             }
             let mut body_received = vec![0_u8; content_length];
-            reader.read_exact(&mut body_received).expect("corps");
+            reader.read_exact(&mut body_received).expect("body");
             received.extend_from_slice(&body_received);
             let response = format!("{status_line}\r\n{headers}\r\n");
-            stream.write_all(response.as_bytes()).expect("entêtes");
-            stream.write_all(&body).expect("corps");
+            stream.write_all(response.as_bytes()).expect("headers");
+            stream.write_all(&body).expect("body");
             received
         });
         (format!("http://{address}/"), handle)
@@ -156,10 +161,10 @@ mod tests {
         let transport = HttpTransport::default();
         let body = transport
             .post_form(&url, b"s=abc&d=def", Duration::from_secs(5), 1024)
-            .expect("réponse");
+            .expect("response");
         assert_eq!(body, b"hello");
-        let received = handle.join().expect("serveur");
-        let received = String::from_utf8(received).expect("requête UTF-8");
+        let received = handle.join().expect("server");
+        let received = String::from_utf8(received).expect("UTF-8 request");
         assert!(received.starts_with("POST / HTTP/1.1"));
         assert!(received
             .to_ascii_lowercase()
@@ -177,9 +182,9 @@ mod tests {
         );
         let error = transport
             .post_form(&url, b"x", Duration::from_secs(5), 1024)
-            .expect_err("HTTP 500 refusé");
+            .expect_err("HTTP 500 refused");
         assert!(error.to_string().contains("500"));
-        handle.join().expect("serveur");
+        handle.join().expect("server");
 
         let (url, handle) = serve_once(
             "HTTP/1.1 302 Found",
@@ -188,9 +193,9 @@ mod tests {
         );
         let error = transport
             .post_form(&url, b"x", Duration::from_secs(5), 1024)
-            .expect_err("redirection refusée");
+            .expect_err("redirect refused");
         assert!(error.to_string().contains("302"));
-        handle.join().expect("serveur");
+        handle.join().expect("server");
     }
 
     #[test]
@@ -203,9 +208,9 @@ mod tests {
         let transport = HttpTransport::default();
         let error = transport
             .post_form(&url, b"x", Duration::from_secs(5), 16)
-            .expect_err("réponse trop grande refusée");
-        assert!(error.to_string().contains("volumineuse"));
-        handle.join().expect("serveur");
+            .expect_err("oversized response refused");
+        assert!(error.to_string().contains("too large"));
+        handle.join().expect("server");
     }
 
     #[test]

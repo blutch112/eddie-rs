@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Pin the CLI language: script greps assert English source strings.
+export EDDIE_RS_LANG=en
+
 SOCKET=/run/eddie-rs/helper.sock
 HELPER_PID=""
 RESOLVED_PID=""
@@ -20,14 +23,14 @@ cleanup() {
 trap cleanup EXIT
 
 fail_with_logs() {
-    echo "Échec E2E ; diagnostic réseau non sensible :" >&2
+    echo "E2E failure; non-sensitive network diagnostics:" >&2
     ./target/debug/eddie-rs --socket "${SOCKET}" status >&2 || true
     ip rule show pref 32764 >&2 || true
     ip route show 198.51.100.0/24 >&2 || true
     ip route show table 51820 198.51.100.0/24 >&2 || true
     resolvectl dns eddie-rs0 >&2 || true
     nft list table inet eddie_rs >&2 || true
-    echo "Journal du helper :" >&2
+    echo "Helper journal:" >&2
     tail -80 /tmp/eddie-rs-helper.log >&2 || true
     exit 1
 }
@@ -40,7 +43,7 @@ for candidate in /usr/lib/systemd/systemd-resolved /lib/systemd/systemd-resolved
     if [[ -x "${candidate}" ]]; then RESOLVED_BIN="${candidate}"; break; fi
 done
 if [[ -z "${RESOLVED_BIN}" ]]; then
-    echo "systemd-resolved introuvable" >&2
+    echo "systemd-resolved not found" >&2
     exit 1
 fi
 "${RESOLVED_BIN}" >/tmp/eddie-rs-resolved.log 2>&1 &
@@ -92,7 +95,7 @@ unset PRIVATE_KEY PEER_PRIVATE PEER_PUBLIC PRESHARED_KEY
 ./target/debug/eddie-rs validate --profile /tmp/eddie-rs-e2e.conf
 ip route add 198.51.100.0/24 dev lo
 ./target/debug/eddie-rs --socket "${SOCKET}" connect --profile /tmp/eddie-rs-e2e.conf --kill-switch || fail_with_logs
-./target/debug/eddie-rs --socket "${SOCKET}" status | grep -q 'Interface présente' || fail_with_logs
+./target/debug/eddie-rs --socket "${SOCKET}" status | grep -q 'Interface present' || fail_with_logs
 ip link show dev eddie-rs0 >/dev/null || fail_with_logs
 ip rule show pref 32764 | grep -q . || fail_with_logs
 ip route show 198.51.100.0/24 | grep -q 'dev lo' || fail_with_logs
@@ -104,39 +107,39 @@ nft list table inet eddie_rs | grep -q 'udp dport 51820' || fail_with_logs
 
 ./target/debug/eddie-rs --socket "${SOCKET}" disconnect || fail_with_logs
 if ip link show dev eddie-rs0 >/dev/null 2>&1; then
-    echo "L’interface existe encore après disconnect" >&2
+    echo "Interface still exists after disconnect" >&2
     fail_with_logs
 fi
 if nft list table inet eddie_rs >/dev/null 2>&1; then
-    echo "La table nftables existe encore après disconnect" >&2
+    echo "nftables table still exists after disconnect" >&2
     fail_with_logs
 fi
 if ip rule show pref 32764 | grep -q .; then
-    echo "La règle de policy routing existe encore après disconnect" >&2
+    echo "Policy routing rule still exists after disconnect" >&2
     fail_with_logs
 fi
 ip route show 198.51.100.0/24 | grep -q 'dev lo' || fail_with_logs
 if [[ -e /run/eddie-rs/state.json ]]; then
-    echo "L’état root existe encore après disconnect" >&2
+    echo "Root state still exists after disconnect" >&2
     fail_with_logs
 fi
 ip route del 198.51.100.0/24 dev lo
 
-# --- Scénario keep-lan : les sous-réseaux connectés restent hors tunnel ---
+# --- keep-lan scenario: connected subnets stay outside the tunnel ---
 ip route add 198.51.100.0/24 dev lo
 ./target/debug/eddie-rs --socket "${SOCKET}" connect --profile /tmp/eddie-rs-e2e.conf --keep-lan --kill-switch || fail_with_logs
-# La route LAN est copiée dans la table dédiée via son device physique (lo ici),
-# alors que le défaut passe par le tunnel.
+# The LAN route is copied into the dedicated table via its physical device (lo here),
+# while the default route goes through the tunnel.
 ip route show table 51820 198.51.100.0/24 | grep -q 'dev lo' || fail_with_logs
 ip route show table 51820 default | grep -q 'dev eddie-rs0' || fail_with_logs
-# Le Network Lock autorise explicitement ce sous-réseau découvert par le helper.
+# The Network Lock explicitly allows this subnet discovered by the helper.
 nft list table inet eddie_rs | grep -q 'daddr 198.51.100.0/24 accept' || fail_with_logs
 ./target/debug/eddie-rs --socket "${SOCKET}" disconnect || fail_with_logs
 # La route LAN d'origine dans la table principale est intacte, et la table
-# dédiée ne contient plus la copie.
+# dedicated table no longer contains the copy.
 ip route show 198.51.100.0/24 | grep -q 'dev lo' || fail_with_logs
 if ip route show table 51820 198.51.100.0/24 | grep -q .; then
-    echo "La copie LAN existe encore dans la table dédiée après disconnect" >&2
+    echo "LAN copy still exists in the dedicated table after disconnect" >&2
     fail_with_logs
 fi
 ip route del 198.51.100.0/24 dev lo

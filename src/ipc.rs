@@ -6,6 +6,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Error, Result};
 use crate::profile::WireGuardProfile;
+use crate::tr;
 use crate::MAX_IPC_MESSAGE_BYTES;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -72,24 +73,26 @@ pub fn read_message(stream: &UnixStream) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Vec::new();
     reader.read_until(b'\n', &mut bytes)?;
     if bytes.len() > MAX_IPC_MESSAGE_BYTES {
-        return Err(Error::Ipc("message trop volumineux".into()));
+        return Err(Error::Ipc(tr!("message too large").into_owned()));
     }
     if !bytes.ends_with(b"\n") {
-        return Err(Error::Ipc("message incomplet ou sans saut de ligne".into()));
+        return Err(Error::Ipc(
+            tr!("incomplete message or missing newline").into_owned(),
+        ));
     }
     bytes.pop();
     if bytes.is_empty() {
-        return Err(Error::Ipc("message vide".into()));
+        return Err(Error::Ipc(tr!("empty message").into_owned()));
     }
     Ok(Zeroizing::new(bytes))
 }
 
 pub fn write_message(stream: &mut UnixStream, payload: &[u8]) -> Result<()> {
     if payload.is_empty() || payload.len() > MAX_IPC_MESSAGE_BYTES {
-        return Err(Error::Ipc("taille de message invalide".into()));
+        return Err(Error::Ipc(tr!("invalid message size").into_owned()));
     }
     if payload.contains(&b'\n') {
-        return Err(Error::Ipc("saut de ligne interne interdit".into()));
+        return Err(Error::Ipc(tr!("internal newline forbidden").into_owned()));
     }
     stream.write_all(payload)?;
     stream.write_all(b"\n")?;
@@ -101,7 +104,7 @@ pub fn response_line(response: &Response) -> Result<Zeroizing<Vec<u8>>> {
     let mut payload = Zeroizing::new(serde_json::to_vec(response)?);
     if payload.contains(&b'\n') {
         payload.zeroize();
-        return Err(Error::Ipc("réponse invalide".into()));
+        return Err(Error::Ipc(tr!("invalid response").into_owned()));
     }
     Ok(payload)
 }
@@ -113,10 +116,10 @@ mod tests {
 
     #[test]
     fn status_round_trip() {
-        let (mut client, mut server) = UnixStream::pair().expect("paire Unix");
+        let (mut client, mut server) = UnixStream::pair().expect("Unix pair");
         let handle = thread::spawn(move || {
-            let request = read_message(&server).expect("requête");
-            let request: Request = serde_json::from_slice(&request).expect("JSON requête");
+            let request = read_message(&server).expect("request");
+            let request: Request = serde_json::from_slice(&request).expect("request JSON");
             assert!(matches!(request, Request::Status));
             let response = Zeroizing::new(
                 serde_json::to_vec(&Response::Status {
@@ -125,12 +128,12 @@ mod tests {
                     degraded: false,
                     detail: None,
                 })
-                .expect("JSON réponse"),
+                .expect("response JSON"),
             );
-            write_message(&mut server, &response).expect("écriture");
+            write_message(&mut server, &response).expect("write");
         });
 
-        let response = send_request(&mut client, &Request::Status).expect("réponse");
+        let response = send_request(&mut client, &Request::Status).expect("response");
         assert!(matches!(
             response,
             Response::Status {
@@ -144,10 +147,10 @@ mod tests {
 
     #[test]
     fn reject_oversized_message() {
-        let (client, mut server) = UnixStream::pair().expect("paire Unix");
+        let (client, mut server) = UnixStream::pair().expect("Unix pair");
         let handle = thread::spawn(move || {
             let payload = vec![b'a'; MAX_IPC_MESSAGE_BYTES + 1];
-            server.write_all(&payload).expect("écriture");
+            server.write_all(&payload).expect("write");
             server.write_all(b"\n").expect("newline");
         });
         assert!(read_message(&client).is_err());

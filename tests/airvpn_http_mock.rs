@@ -22,7 +22,7 @@ fn percent_decode(input: &str) -> Vec<u8> {
     while index < bytes.len() {
         if bytes[index] == b'%' {
             let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).expect("hex");
-            output.push(u8::from_str_radix(hex, 16).expect("octet"));
+            output.push(u8::from_str_radix(hex, 16).expect("byte"));
             index += 3;
         } else {
             output.push(bytes[index]);
@@ -42,10 +42,10 @@ fn user_xml() -> String {
 
 #[test]
 fn login_over_real_http_with_encrypted_envelope() {
-    let private_key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 4096).expect("clé RSA");
+    let private_key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 4096).expect("RSA key");
     let public_key = RsaPublicKey::from(&private_key);
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("adresse");
+    let address = listener.local_addr().expect("address");
 
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
@@ -54,7 +54,7 @@ fn login_over_real_http_with_encrypted_envelope() {
         let mut request_line = String::new();
         loop {
             let mut line = String::new();
-            reader.read_line(&mut line).expect("ligne");
+            reader.read_line(&mut line).expect("line");
             if line == "\r\n" || line.is_empty() {
                 break;
             }
@@ -66,33 +66,25 @@ fn login_over_real_http_with_encrypted_envelope() {
             }
         }
         let mut body = vec![0_u8; content_length];
-        reader.read_exact(&mut body).expect("corps");
+        reader.read_exact(&mut body).expect("body");
         assert!(request_line.starts_with("POST / HTTP/1.1"));
 
         // Opens the envelope like the AirVPN server would.
-        let body = String::from_utf8(body).expect("corps UTF-8");
-        let (s_part, d_part) = body.split_once("&d=").expect("champs s et d");
+        let body = String::from_utf8(body).expect("UTF-8 body");
+        let (s_part, d_part) = body.split_once("&d=").expect("s and d fields");
         let wrapped = BASE64
             .decode(percent_decode(s_part.strip_prefix("s=").expect("s")))
             .expect("s Base64");
         let plain = private_key
             .decrypt(Pkcs1v15Encrypt, &wrapped)
-            .expect("ouverture RSA");
-        let session_params = crypto::decode_assoc(&plain).expect("paramètres de session");
-        let key: [u8; 32] = session_params[0]
-            .1
-            .clone()
-            .try_into()
-            .expect("clé 32 octets");
-        let iv: [u8; 16] = session_params[1]
-            .1
-            .clone()
-            .try_into()
-            .expect("IV 16 octets");
+            .expect("RSA unwrap");
+        let session_params = crypto::decode_assoc(&plain).expect("session parameters");
+        let key: [u8; 32] = session_params[0].1.clone().try_into().expect("32-byte key");
+        let iv: [u8; 16] = session_params[1].1.clone().try_into().expect("16-byte IV");
         let session = SessionKey::from_raw(key, iv);
 
         let encrypted = BASE64.decode(percent_decode(d_part)).expect("d Base64");
-        let decrypted = crypto::decrypt_response(&session, &encrypted).expect("paramètres");
+        let decrypted = crypto::decrypt_response(&session, &encrypted).expect("parameters");
         let params = crypto::decode_assoc(decrypted.as_bytes()).expect("assoc");
         let find = |name: &str| {
             params
@@ -119,8 +111,8 @@ fn login_over_real_http_with_encrypted_envelope() {
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             response.len()
         );
-        stream.write_all(headers.as_bytes()).expect("entêtes");
-        stream.write_all(&response).expect("corps");
+        stream.write_all(headers.as_bytes()).expect("headers");
+        stream.write_all(&response).expect("body");
     });
 
     let directory = tempfile::tempdir().expect("tempdir");
@@ -142,8 +134,8 @@ fn login_over_real_http_with_encrypted_envelope() {
     };
 
     let xml = client.login(&credentials).expect("login HTTP");
-    let user = parse_user(&xml).expect("utilisateur");
+    let user = parse_user(&xml).expect("user");
     assert_eq!(user.login, "utilisateur-test");
     assert_eq!(user.keys.len(), 1);
-    server.join().expect("serveur");
+    server.join().expect("server");
 }

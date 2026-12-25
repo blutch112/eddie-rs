@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use crate::error::{Error, Result};
 use crate::helper::system::validate_root_ancestors;
+use crate::tr;
 
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;
 
@@ -28,28 +29,28 @@ impl HelperConfig {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(Error::Config(
-                "la configuration du helper doit être un fichier régulier".into(),
+                tr!("the helper configuration must be a regular file").into_owned(),
             ));
         }
         if metadata.uid() != 0 {
             return Err(Error::Config(
-                "la configuration du helper doit appartenir à root".into(),
+                tr!("the helper configuration must be owned by root").into_owned(),
             ));
         }
         if metadata.permissions().mode() & 0o022 != 0 {
             return Err(Error::Config(
-                "la configuration du helper ne doit pas être modifiable par le groupe ou les autres"
-                    .into(),
+                tr!("the helper configuration must not be writable by group or others")
+                    .into_owned(),
             ));
         }
         if metadata.len() > MAX_CONFIG_BYTES {
-            return Err(Error::Config("configuration trop volumineuse".into()));
+            return Err(Error::Config(tr!("configuration too large").into_owned()));
         }
         let mut content = String::new();
         file.take(MAX_CONFIG_BYTES + 1)
             .read_to_string(&mut content)?;
         if content.len() > MAX_CONFIG_BYTES as usize {
-            return Err(Error::Config("configuration trop volumineuse".into()));
+            return Err(Error::Config(tr!("configuration too large").into_owned()));
         }
         let config: Self = toml::from_str(&content)?;
         config.validate()?;
@@ -65,13 +66,14 @@ impl HelperConfig {
                 .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
         {
             return Err(Error::Config(
-                "socket_path doit être un chemin absolu normalisé finissant par helper.sock".into(),
+                tr!("socket_path must be a normalized absolute path ending in helper.sock")
+                    .into_owned(),
             ));
         }
         if self.allowed_uids.len() != 1 {
             return Err(Error::Config(
-                "allowed_uids doit contenir exactement un UID : le helper est dédié à un seul utilisateur"
-                    .into(),
+                tr!("allowed_uids must contain exactly one UID: the helper is dedicated to a single user")
+                    .into_owned(),
             ));
         }
         Ok(())

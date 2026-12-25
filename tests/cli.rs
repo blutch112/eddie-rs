@@ -19,7 +19,7 @@ fn valid_profile() -> (String, String, String) {
 
 fn write_profile(directory: &Path, content: &str, mode: u32) -> PathBuf {
     let path = directory.join("profile.conf");
-    fs::write(&path, content).expect("écriture profil");
+    fs::write(&path, content).expect("profile write");
     fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("permissions");
     path
 }
@@ -31,13 +31,13 @@ fn validate_accepts_profile_without_leaking_keys() {
     let path = write_profile(directory.path(), &content, 0o600);
 
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("validate")
         .arg("--profile")
         .arg(path)
         .assert()
         .success()
-        .stdout(predicate::str::contains("Profil valide"))
+        .stdout(predicate::str::contains("Valid profile"))
         .stdout(predicate::str::contains(private).not())
         .stdout(predicate::str::contains(preshared).not());
 }
@@ -48,19 +48,19 @@ fn validate_rejects_insecure_permissions_and_symlinks() {
     let (content, _, _) = valid_profile();
     let insecure = write_profile(directory.path(), &content, 0o644);
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("validate")
         .arg("--profile")
         .arg(&insecure)
         .assert()
         .failure()
-        .stderr(predicate::str::contains("permissions trop larges"));
+        .stderr(predicate::str::contains("permissions too broad"));
 
     fs::set_permissions(&insecure, fs::Permissions::from_mode(0o600)).expect("chmod");
     let link = directory.path().join("link.conf");
     std::os::unix::fs::symlink(&insecure, &link).expect("symlink");
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("validate")
         .arg("--profile")
         .arg(link)
@@ -75,26 +75,26 @@ fn validate_rejects_shell_directives() {
     let content = content.replace("MTU = 1420", "PostUp = touch /tmp/interdit");
     let path = write_profile(directory.path(), &content, 0o600);
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("validate")
         .arg("--profile")
         .arg(path)
         .assert()
         .failure()
-        .stderr(predicate::str::contains("directive interdite ou inconnue"));
+        .stderr(predicate::str::contains("forbidden or unknown directive"));
 }
 
 #[test]
 fn status_fails_cleanly_without_helper() {
     let directory = tempfile::tempdir().expect("tempdir");
     Command::cargo_bin("eddie-rs")
-        .expect("binaire")
+        .expect("binary")
         .arg("--socket")
         .arg(directory.path().join("absent.sock"))
         .arg("status")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("connexion impossible"));
+        .stderr(predicate::str::contains("cannot connect"));
 }
 
 #[test]
@@ -112,10 +112,10 @@ fn helper_rejects_insecure_configuration() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).expect("permissions");
 
     Command::cargo_bin("eddie-rs-helper")
-        .expect("binaire helper")
+        .expect("helper binary")
         .arg("--config")
         .arg(path)
         .assert()
         .failure()
-        .stderr(predicate::str::contains("ne doit pas être modifiable"));
+        .stderr(predicate::str::contains("must not be writable"));
 }

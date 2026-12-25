@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::airvpn::files::{read_private_file, write_private_file};
 use crate::error::{Error, Result};
+use crate::trf;
 
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_USER_BYTES: usize = 1024 * 1024;
@@ -28,8 +29,9 @@ impl Cache {
 
     pub fn save_manifest(&self, xml: &str) -> Result<()> {
         if xml.len() > MAX_MANIFEST_BYTES {
-            return Err(Error::Config(format!(
-                "manifest trop volumineux pour le cache (limite {MAX_MANIFEST_BYTES} octets)"
+            return Err(Error::Config(trf!(
+                "manifest too large for the cache (limit {0} bytes)",
+                MAX_MANIFEST_BYTES
             )));
         }
         write_private_file(&self.dir.join("manifest.xml"), xml.as_bytes())
@@ -37,8 +39,9 @@ impl Cache {
 
     pub fn save_user(&self, xml: &Zeroizing<String>) -> Result<()> {
         if xml.len() > MAX_USER_BYTES {
-            return Err(Error::Config(format!(
-                "nœud utilisateur trop volumineux pour le cache (limite {MAX_USER_BYTES} octets)"
+            return Err(Error::Config(trf!(
+                "user node too large for the cache (limit {0} bytes)",
+                MAX_USER_BYTES
             )));
         }
         write_private_file(&self.dir.join("user.xml"), xml.as_bytes())

@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::ipc::{self, Request, Response};
 use crate::profile::WireGuardProfile;
+use crate::{tr, trf};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClientStatus {
@@ -39,7 +40,7 @@ impl Client {
         })? {
             Response::Ok { message } => Ok(message),
             Response::Error { message, .. } => Err(Error::Helper(message)),
-            _ => Err(Error::Ipc("réponse inattendue à Apply".into())),
+            _ => Err(Error::Ipc(tr!("unexpected response to Apply").into_owned())),
         }
     }
 
@@ -47,7 +48,9 @@ impl Client {
         match self.send(Request::Remove)? {
             Response::Ok { message } => Ok(message),
             Response::Error { message, .. } => Err(Error::Helper(message)),
-            _ => Err(Error::Ipc("réponse inattendue à Remove".into())),
+            _ => Err(Error::Ipc(
+                tr!("unexpected response to Remove").into_owned(),
+            )),
         }
     }
 
@@ -65,15 +68,18 @@ impl Client {
                 detail,
             }),
             Response::Error { message, .. } => Err(Error::Helper(message)),
-            _ => Err(Error::Ipc("réponse inattendue à Status".into())),
+            _ => Err(Error::Ipc(
+                tr!("unexpected response to Status").into_owned(),
+            )),
         }
     }
 
     fn send(&self, request: Request) -> Result<Response> {
         let mut stream = UnixStream::connect(&self.socket_path).map_err(|error| {
-            Error::Ipc(format!(
-                "connexion impossible à {} : {error}",
-                self.socket_path.display()
+            Error::Ipc(trf!(
+                "cannot connect to {0}: {1}",
+                self.socket_path.display(),
+                error
             ))
         })?;
         let timeout = Some(Duration::from_secs(30));
