@@ -270,24 +270,6 @@ fn status_prints_a_table() {
 }
 
 #[test]
-fn completions_are_generated_for_each_shell() {
-    for (shell, expected) in [
-        ("bash", "complete"),
-        ("zsh", "#compdef"),
-        ("fish", "complete -c eddie-rs"),
-    ] {
-        Command::cargo_bin("eddie-rs")
-            .expect("binary")
-            .arg("completions")
-            .arg(shell)
-            .assert()
-            .success()
-            .stdout(predicate::str::contains(expected))
-            .stdout(predicate::str::contains("eddie-rs"));
-    }
-}
-
-#[test]
 fn init_writes_credentials_securely_and_refuses_overwrite() {
     let directory = tempfile::tempdir().expect("tempdir");
     let config = directory.path().join("airvpn.toml");

@@ -1,0 +1,443 @@
+#compdef eddie-rs
+
+autoload -U is-at-least
+
+_eddie-rs() {
+    typeset -A opt_args
+    typeset -a _arguments_options
+    local ret=1
+
+    if is-at-least 5.2; then
+        _arguments_options=(-s -S -C)
+    else
+        _arguments_options=(-s -C)
+    fi
+
+    local context curcontext="$curcontext" state line
+    _arguments "${_arguments_options[@]}" : \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'-V[Print version]' \
+'--version[Print version]' \
+":: :_eddie-rs_commands" \
+"*::: :->eddie-rs" \
+&& ret=0
+    case $state in
+    (eddie-rs)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:eddie-rs-command-$line[1]:"
+        case $line[1] in
+            (init)
+_arguments "${_arguments_options[@]}" : \
+'--login=[AirVPN login (otherwise asked interactively)]: :_default' \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'--password-stdin[Read the password from stdin instead of the terminal (scripts)]' \
+'--force[Replace an existing credentials file]' \
+'--no-login[Do not log in after writing the credentials]' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(login)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(servers)
+_arguments "${_arguments_options[@]}" : \
+'--country=[Filter on country code (e.g. de, nl, ch)]: :_default' \
+'--search=[Filter on name or city (substring, case-insensitive)]: :_default' \
+'--limit=[Maximum number of servers displayed]: :_default' \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'--refresh[Reload the manifest from AirVPN (display only, not persisted)]' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(connect)
+_arguments "${_arguments_options[@]}" : \
+'-p+[Local WireGuard .conf profile instead of an AirVPN server]: :_files' \
+'--profile=[Local WireGuard .conf profile instead of an AirVPN server]: :_files' \
+'--key=[AirVPN key name (default\: configured key or single key)]: :_default' \
+'--port=[WireGuard UDP port (default\: first mode of the manifest)]: :_default' \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'--keep-lan[Keep directly connected LAN subnets outside the tunnel (discovered by the root helper)]' \
+'--kill-switch[Enable the nftables Network Lock (block any traffic outside the tunnel)]' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::target -- Server name, or 2-letter country code (e.g. ch) for the fastest server in that country; omit for the fastest overall:_default' \
+&& ret=0
+;;
+(disconnect)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(validate)
+_arguments "${_arguments_options[@]}" : \
+'-p+[]: :_files' \
+'--profile=[]: :_files' \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(profiles)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_eddie-rs__subcmd__profiles_commands" \
+"*::: :->profiles" \
+&& ret=0
+
+    case $state in
+    (profiles)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:eddie-rs-profiles-command-$line[1]:"
+        case $line[1] in
+            (default)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'--clear[Remove the default key]' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::name -- Key name, as shown by '\''eddie-rs profiles'\'':_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_eddie-rs__subcmd__profiles__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:eddie-rs-profiles-help-command-$line[1]:"
+        case $line[1] in
+            (default)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(account)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_eddie-rs__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:eddie-rs-help-command-$line[1]:"
+        case $line[1] in
+            (init)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(login)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(servers)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(connect)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(disconnect)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(validate)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(profiles)
+_arguments "${_arguments_options[@]}" : \
+":: :_eddie-rs__subcmd__help__subcmd__profiles_commands" \
+"*::: :->profiles" \
+&& ret=0
+
+    case $state in
+    (profiles)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:eddie-rs-help-profiles-command-$line[1]:"
+        case $line[1] in
+            (default)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(account)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+}
+
+(( $+functions[_eddie-rs_commands] )) ||
+_eddie-rs_commands() {
+    local commands; commands=(
+'init:Configure AirVPN credentials (hidden prompt) then authenticate' \
+'login:Authenticate with AirVPN and cache the manifest and keys' \
+'servers:List AirVPN servers in a table, with filters' \
+'connect:Establish the tunnel through the root helper\: fastest server, given server or local profile' \
+'disconnect:Remove the tunnel and restore DNS, routes and firewall' \
+'status:Show the tunnel state without revealing keys' \
+'validate:Validate a local WireGuard .conf profile without connecting' \
+'profiles:List AirVPN WireGuard keys and manage the default key' \
+'account:Show AirVPN account information (read-only)' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'eddie-rs commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__account_commands] )) ||
+_eddie-rs__subcmd__account_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs account commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__connect_commands] )) ||
+_eddie-rs__subcmd__connect_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs connect commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__disconnect_commands] )) ||
+_eddie-rs__subcmd__disconnect_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs disconnect commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help_commands] )) ||
+_eddie-rs__subcmd__help_commands() {
+    local commands; commands=(
+'init:Configure AirVPN credentials (hidden prompt) then authenticate' \
+'login:Authenticate with AirVPN and cache the manifest and keys' \
+'servers:List AirVPN servers in a table, with filters' \
+'connect:Establish the tunnel through the root helper\: fastest server, given server or local profile' \
+'disconnect:Remove the tunnel and restore DNS, routes and firewall' \
+'status:Show the tunnel state without revealing keys' \
+'validate:Validate a local WireGuard .conf profile without connecting' \
+'profiles:List AirVPN WireGuard keys and manage the default key' \
+'account:Show AirVPN account information (read-only)' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'eddie-rs help commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__account_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__account_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs help account commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__connect_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__connect_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs help connect commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__disconnect_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__disconnect_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs help disconnect commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__help_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs help help commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__init_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__init_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs help init commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__login_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__login_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs help login commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__profiles_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__profiles_commands() {
+    local commands; commands=(
+'default:Set the default WireGuard key used by '\''eddie-rs connect'\''' \
+    )
+    _describe -t commands 'eddie-rs help profiles commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__profiles__subcmd__default_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__profiles__subcmd__default_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs help profiles default commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__servers_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__servers_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs help servers commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__status_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs help status commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__validate_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__validate_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs help validate commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__init_commands] )) ||
+_eddie-rs__subcmd__init_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs init commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__login_commands] )) ||
+_eddie-rs__subcmd__login_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs login commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__profiles_commands] )) ||
+_eddie-rs__subcmd__profiles_commands() {
+    local commands; commands=(
+'default:Set the default WireGuard key used by '\''eddie-rs connect'\''' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'eddie-rs profiles commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__profiles__subcmd__default_commands] )) ||
+_eddie-rs__subcmd__profiles__subcmd__default_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs profiles default commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__profiles__subcmd__help_commands] )) ||
+_eddie-rs__subcmd__profiles__subcmd__help_commands() {
+    local commands; commands=(
+'default:Set the default WireGuard key used by '\''eddie-rs connect'\''' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'eddie-rs profiles help commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__profiles__subcmd__help__subcmd__default_commands] )) ||
+_eddie-rs__subcmd__profiles__subcmd__help__subcmd__default_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs profiles help default commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__profiles__subcmd__help__subcmd__help_commands] )) ||
+_eddie-rs__subcmd__profiles__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs profiles help help commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__servers_commands] )) ||
+_eddie-rs__subcmd__servers_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs servers commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__status_commands] )) ||
+_eddie-rs__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs status commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__validate_commands] )) ||
+_eddie-rs__subcmd__validate_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs validate commands' commands "$@"
+}
+
+if [ "$funcstack[1]" = "_eddie-rs" ]; then
+    _eddie-rs "$@"
+else
+    compdef _eddie-rs eddie-rs
+fi

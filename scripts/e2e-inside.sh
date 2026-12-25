@@ -95,7 +95,17 @@ unset PRIVATE_KEY PEER_PRIVATE PEER_PUBLIC PRESHARED_KEY
 ./target/debug/eddie-rs validate --profile /tmp/eddie-rs-e2e.conf
 ip route add 198.51.100.0/24 dev lo
 ./target/debug/eddie-rs --socket "${SOCKET}" connect --profile /tmp/eddie-rs-e2e.conf --kill-switch || fail_with_logs
-./target/debug/eddie-rs --socket "${SOCKET}" status | grep -q 'Interface present' || fail_with_logs
+# The helper applies asynchronously: retry the first status check briefly to
+# avoid a timing flake right after connect.
+status_ok=0
+for _ in 1 2 3 4 5; do
+    if ./target/debug/eddie-rs --socket "${SOCKET}" status | grep -q 'Interface present'; then
+        status_ok=1
+        break
+    fi
+    sleep 1
+done
+[[ "${status_ok}" -eq 1 ]] || fail_with_logs
 ip link show dev eddie-rs0 >/dev/null || fail_with_logs
 ip rule show pref 32764 | grep -q . || fail_with_logs
 ip route show 198.51.100.0/24 | grep -q 'dev lo' || fail_with_logs

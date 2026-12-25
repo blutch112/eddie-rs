@@ -34,15 +34,7 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("Key name, as shown by 'eddie-rs profiles'", "Nom de la clé, comme affiché par « eddie-rs profiles »"),
     ("Remove the default key", "Supprime la clé par défaut"),
     ("Show AirVPN account information (read-only)", "Affiche les informations du compte AirVPN (lecture seule)"),
-    ("Generate or install shell completion scripts (bash, zsh, fish)", "Génère ou installe les scripts de completion shell (bash, zsh, fish)"),
-    ("Shell type: bash, zsh or fish", "Type de shell : bash, zsh ou fish"),
-    ("Install the completion script instead of printing it (system-wide, via sudo if needed)", "Installe le script de completion au lieu de l'afficher (système, via sudo si nécessaire)"),
-    ("Install for the current user only, without root", "Installe pour l'utilisateur courant uniquement, sans root"),
     ("Error: {0}", "Erreur : {0}"),
-    ("Root privileges required; re-running with sudo...", "Privilèges root requis ; relance via sudo..."),
-    ("elevation through sudo failed", "échec de l'élévation via sudo"),
-    ("{0} completion installed: {1}", "Completion {0} installée : {1}"),
-    ("Note: {0}", "Note : {0}"),
     ("{0} already exists; use --force to replace it", "{0} existe déjà ; utilisez --force pour le remplacer"),
     ("--login is required when --password-stdin is used", "--login est requis lorsque --password-stdin est utilisé"),
     ("AirVPN login: ", "Login AirVPN : "),
@@ -113,6 +105,4 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("no usable server found for country '{0}'", "aucun serveur utilisable trouvé pour le pays « {0} »"),
     ("no usable server found in the manifest", "aucun serveur utilisable trouvé dans le manifest"),
     // Completion installation (src/completions.rs).
-    ("no completion directory found for {0}; checked: {1}", "aucun répertoire de completion trouvé pour {0} ; chemins vérifiés : {1}"),
-    ("add `fpath=(~/.zfunc $fpath)` before `compinit` in ~/.zshrc", "ajoutez `fpath=(~/.zfunc $fpath)` avant `compinit` dans ~/.zshrc"),
 ];

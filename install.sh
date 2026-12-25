@@ -11,8 +11,15 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN_CLIENT="${SCRIPT_DIR}/target/release/eddie-rs"
-BIN_HELPER="${SCRIPT_DIR}/target/release/eddie-rs-helper"
+# Binaries are looked up in target/release/ (source checkout) or next to this
+# script (flat release tarball layout).
+if [[ -x "${SCRIPT_DIR}/target/release/eddie-rs" ]]; then
+    BIN_DIR="${SCRIPT_DIR}/target/release"
+else
+    BIN_DIR="${SCRIPT_DIR}"
+fi
+BIN_CLIENT="${BIN_DIR}/eddie-rs"
+BIN_HELPER="${BIN_DIR}/eddie-rs-helper"
 SERVICE_FILE="${SCRIPT_DIR}/examples/eddie-rs-helper.service"
 TARGET_USER="${SUDO_USER:-$(id -un)}"
 TARGET_UID="$(id -u "${TARGET_USER}")"
@@ -32,16 +39,20 @@ fi
 
 # --- 1. Binaries: use the release build, or build them with Podman ----------
 if [[ ! -x "${BIN_CLIENT}" || ! -x "${BIN_HELPER}" ]]; then
-    log "Release binaries missing: building in Podman (no global installation)."
-    command -v podman >/dev/null || die "podman is required to build from sources."
-    "${SCRIPT_DIR}/scripts/podman-build.sh"
+    if [[ -f "${SCRIPT_DIR}/scripts/podman-build.sh" ]]; then
+        log "Release binaries missing: building in Podman (no global installation)."
+        command -v podman >/dev/null || die "podman is required to build from sources."
+        "${SCRIPT_DIR}/scripts/podman-build.sh"
+    else
+        die "Binaries not found next to this script; download the release tarball."
+    fi
 fi
 [[ -x "${BIN_CLIENT}" && -x "${BIN_HELPER}" ]] || die "Binaries not found after the build."
 
 # If a SHA256SUMS file sits next to the binaries, verify before installing.
-if [[ -f "${SCRIPT_DIR}/target/release/SHA256SUMS" ]]; then
+if [[ -f "${BIN_DIR}/SHA256SUMS" ]]; then
     log "Verifying binary SHA256 checksums."
-    (cd "${SCRIPT_DIR}/target/release" && sha256sum -c SHA256SUMS)
+    (cd "${BIN_DIR}" && sha256sum -c SHA256SUMS)
 fi
 
 # --- 2. Runtime dependencies -------------------------------------------------
@@ -81,13 +92,27 @@ fi
 "${SUDO[@]}" systemctl enable --now eddie-rs-helper.service
 
 # --- 4. Shell completions ----------------------------------------------------
-# Uses the CLI's own installer, which probes distribution-specific target
-# directories. A missing directory only skips that shell.
+# Pre-generated scripts committed in examples/completions/ (kept in sync with
+# the CLI by tests/completions_fresh.rs). Distribution variants are handled by
+# probing several standard target directories.
 log "Installing shell completions (bash, zsh, fish) when target directories exist."
-for shell in bash zsh fish; do
-    "${SUDO[@]}" /usr/local/bin/eddie-rs completions "${shell}" --install || \
-        warn "No completion directory for ${shell}: skipped (user install: eddie-rs completions ${shell} --install --user)."
-done
+copy_completion() { # <source file> <dir 1> <dir 2> <target name>
+    local src="$1" name="$4" dir
+    for dir in "$2" "$3"; do
+        if [[ -d "${dir}" ]]; then
+            "${SUDO[@]}" install -m 0644 "${src}" "${dir}/${name}" \
+                && log "Installed ${name} in ${dir}." && return 0
+        fi
+    done
+    warn "No completion directory for ${name}: skipped (manual copy from examples/completions/)."
+    return 0
+}
+copy_completion "${SCRIPT_DIR}/examples/completions/eddie-rs.bash" \
+    /usr/share/bash-completion/completions /etc/bash_completion.d eddie-rs
+copy_completion "${SCRIPT_DIR}/examples/completions/_eddie-rs" \
+    /usr/share/zsh/site-functions /usr/local/share/zsh/site-functions _eddie-rs
+copy_completion "${SCRIPT_DIR}/examples/completions/eddie-rs.fish" \
+    /usr/share/fish/vendor_completions.d /etc/fish/completions eddie-rs.fish
 
 # --- 5. User configuration ---------------------------------------------------
 USER_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/eddie-rs"

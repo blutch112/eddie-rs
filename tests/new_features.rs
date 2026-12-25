@@ -221,59 +221,6 @@ fn connect_explicit_server_still_works() {
 }
 
 #[test]
-fn completions_install_user_targets_user_directories() {
-    let home = tempfile::tempdir().expect("tempdir");
-
-    Command::cargo_bin("eddie-rs")
-        .expect("binary")
-        .env("HOME", home.path())
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_DATA_HOME")
-        .arg("completions")
-        .arg("fish")
-        .arg("--install")
-        .arg("--user")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("eddie-rs.fish"));
-    let installed = home.path().join(".config/fish/completions/eddie-rs.fish");
-    assert!(installed.is_file(), "fish completion installed");
-    let content = fs::read_to_string(&installed).expect("read completion");
-    assert!(content.contains("complete -c eddie-rs"));
-
-    Command::cargo_bin("eddie-rs")
-        .expect("binary")
-        .env("HOME", home.path())
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_DATA_HOME")
-        .arg("completions")
-        .arg("bash")
-        .arg("--install")
-        .arg("--user")
-        .assert()
-        .success();
-    assert!(home
-        .path()
-        .join(".local/share/bash-completion/completions/eddie-rs")
-        .is_file());
-
-    // Zsh prints the fpath note.
-    Command::cargo_bin("eddie-rs")
-        .expect("binary")
-        .env("HOME", home.path())
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_DATA_HOME")
-        .arg("completions")
-        .arg("zsh")
-        .arg("--install")
-        .arg("--user")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("fpath"));
-    assert!(home.path().join(".zfunc/_eddie-rs").is_file());
-}
-
-#[test]
 fn help_and_errors_follow_the_detected_language() {
     let (_directory, config) = prepared_config("");
 
