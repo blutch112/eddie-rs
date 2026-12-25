@@ -20,6 +20,9 @@ use crate::{tr, trf};
 
 const NFT_TABLE: &str = "eddie_rs";
 const NFT_CHAIN: &str = "output";
+/// NAT chain redirecting uplink DNS queries to the tunnel DNS servers in
+/// full-tunnel mode (see configure_nftables).
+const NFT_NAT_CHAIN: &str = "dns_nat";
 const MAX_STATE_BYTES: u64 = 64 * 1024;
 const HANDSHAKE_TIMEOUT_SECS: u64 = 200;
 
@@ -352,10 +355,26 @@ impl<R: CommandRunner> WireGuardManager<R> {
         } else {
             Vec::new()
         };
-        if kill_switch {
+        // Full-tunnel mode only: applications reading resolv.conf(5)
+        // directly query the uplink DNS servers, which the diversion rule
+        // sends into the tunnel where they never answer. Redirect those
+        // queries to the tunnel DNS servers (see configure_nftables).
+        // Application mode keeps DNS on the direct connection by design.
+        let uplink_dns = if apps.is_none() {
+            self.discover_dns_servers()
+        } else {
+            Vec::new()
+        };
+        if kill_switch || !uplink_dns.is_empty() {
+            if self.nft_table_exists()? {
+                return Err(Error::Helper(
+                    tr!("the nftables eddie_rs table already exists; refusing to replace it")
+                        .into_owned(),
+                ));
+            }
             state.firewall = true;
             self.write_state(Some(state))?;
-            self.configure_firewall(profile, &lan_routes)?;
+            self.configure_nftables(profile, &lan_routes, kill_switch, &uplink_dns)?;
         }
 
         state.interface_created = true;
@@ -649,35 +668,84 @@ impl<R: CommandRunner> WireGuardManager<R> {
         )
     }
 
-    fn configure_firewall(
+    /// Builds the nftables table in a single atomic transaction:
+    /// - the Network Lock filter chain (kill-switch only): policy drop, with
+    ///   loopback, tunnel, WireGuard endpoint and preserved LAN allowed;
+    /// - the dns_nat chain (full-tunnel mode with uplink-mode resolv.conf
+    ///   only): redirects DNS queries addressed to the uplink resolvers to
+    ///   the tunnel DNS servers. Applications reading resolv.conf(5)
+    ///   directly would otherwise send those queries into the tunnel, where
+    ///   the uplink resolvers never answer. The redirect keeps DNS inside
+    ///   the tunnel (no leak to the uplink resolver) and modifies no file,
+    ///   so the helper sandbox (ProtectSystem=strict) stays intact. conntrack
+    ///   rewrites the replies back to the original resolver address.
+    ///
+    /// All addresses come from the validated profile or from the
+    /// trust-checked resolv.conf parse: they are inert rule data.
+    fn configure_nftables(
         &self,
         profile: &WireGuardProfile,
         lan_routes: &[LanRoute],
+        kill_switch: bool,
+        uplink_dns: &[IpAddr],
     ) -> Result<()> {
-        let family = if profile.peer.endpoint.is_ipv4() {
-            "ip"
-        } else {
-            "ip6"
-        };
-        // With keep-lan, directly-connected subnets discovered by the root
-        // helper are also allowed outside the tunnel; nothing else is.
-        let mut lan_rules = String::new();
-        for route in lan_routes {
-            let family = if route.network.addr().is_ipv6() {
-                "ip6"
+        // One tunnel DNS server per address family for the redirect.
+        let tunnel_dns_v4 = profile.dns.iter().find(|ip| ip.is_ipv4());
+        let tunnel_dns_v6 = profile.dns.iter().find(|ip| ip.is_ipv6());
+        let mut nat_rules = String::new();
+        for server in uplink_dns {
+            let (family, tunnel_dns) = if server.is_ipv4() {
+                ("ip", tunnel_dns_v4)
             } else {
-                "ip"
+                ("ip6", tunnel_dns_v6)
             };
-            lan_rules.push_str(&format!(
-                "  oifname != \"{INTERFACE_NAME}\" {family} daddr {} accept\n",
-                route.network
-            ));
+            let Some(tunnel_dns) = tunnel_dns else {
+                // No tunnel DNS of this family: leave those queries alone
+                // rather than redirecting them to a wrong-family address.
+                continue;
+            };
+            for protocol in ["udp", "tcp"] {
+                nat_rules.push_str(&format!(
+                    "  {family} daddr {server} {protocol} dport 53 dnat to {tunnel_dns}\n"
+                ));
+            }
         }
-        let ruleset = format!(
-            "table inet {NFT_TABLE} {{\n chain {NFT_CHAIN} {{\n  type filter hook output priority 0; policy drop;\n  oifname == \"lo\" accept\n  oifname == \"{INTERFACE_NAME}\" accept\n  oifname != \"{INTERFACE_NAME}\" meta mark == 0xca6c {family} daddr {} udp dport {} accept\n{lan_rules} }}\n}}\n",
-            profile.peer.endpoint.ip(),
-            profile.peer.endpoint.port()
-        );
+        let nat_chain = if nat_rules.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " chain {NFT_NAT_CHAIN} {{\n  type nat hook output priority -100; policy accept;\n{nat_rules} }}\n"
+            )
+        };
+        let filter_chain = if kill_switch {
+            let family = if profile.peer.endpoint.is_ipv4() {
+                "ip"
+            } else {
+                "ip6"
+            };
+            // With keep-lan, directly-connected subnets discovered by the
+            // root helper are also allowed outside the tunnel; nothing else is.
+            let mut lan_rules = String::new();
+            for route in lan_routes {
+                let family = if route.network.addr().is_ipv6() {
+                    "ip6"
+                } else {
+                    "ip"
+                };
+                lan_rules.push_str(&format!(
+                    "  oifname != \"{INTERFACE_NAME}\" {family} daddr {} accept\n",
+                    route.network
+                ));
+            }
+            format!(
+                " chain {NFT_CHAIN} {{\n  type filter hook output priority 0; policy drop;\n  oifname == \"lo\" accept\n  oifname == \"{INTERFACE_NAME}\" accept\n  oifname != \"{INTERFACE_NAME}\" meta mark == 0xca6c {family} daddr {} udp dport {} accept\n{lan_rules} }}\n",
+                profile.peer.endpoint.ip(),
+                profile.peer.endpoint.port()
+            )
+        } else {
+            String::new()
+        };
+        let ruleset = format!("table inet {NFT_TABLE} {{\n{nat_chain}{filter_chain}}}\n");
         self.run_checked_input(Program::Nft, &strings(&["-f", "-"]), ruleset.as_bytes())
     }
 
@@ -1281,6 +1349,13 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let manager =
             WireGuardManager::new(runner, directory.path().join("state.json")).expect("manager");
+        // Hermetic default: a loopback-stub resolv.conf inside the temp
+        // directory, so full-tunnel applies never touch the host's real
+        // /etc/resolv.conf. Tests exercising the rewrite override it with
+        // with_resolv_conf.
+        let resolv = directory.path().join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 127.0.0.53\n").expect("resolv.conf");
+        let manager = manager.with_resolv_conf(resolv);
         (directory, manager)
     }
 
@@ -1646,6 +1721,11 @@ mod tests {
             Box::new(FakeBpfHandle(bpf.clone())),
         )
         .expect("manager");
+        // Hermetic default, like manager(): loopback-stub resolv.conf in
+        // the temp directory.
+        let resolv = directory.path().join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 127.0.0.53\n").expect("resolv.conf");
+        let manager = manager.with_resolv_conf(resolv);
         (directory, manager, bpf)
     }
 
@@ -1937,5 +2017,119 @@ nameserver 2001:db8::53 # inline comment
             .expect("pin route del");
         let via_index = del.args.iter().position(|arg| arg == "via").expect("via");
         assert_eq!(del.args[via_index + 1], "10.0.2.2");
+    }
+
+    /// Profile with both IPv4 and IPv6 tunnel DNS servers.
+    fn dual_stack_dns_profile() -> WireGuardProfile {
+        let input = format!(
+            "[Interface]\nPrivateKey = {}\nAddress = 10.66.66.2/32\nDNS = 10.66.66.1, fd00::1\nMTU = 1420\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 192.0.2.10:51820\n",
+            BASE64.encode([1_u8; 32]),
+            BASE64.encode([2_u8; 32])
+        );
+        profile::parse(&input).expect("valid profile")
+    }
+
+    fn nft_input(manager: &WireGuardManager<FakeRunner>) -> String {
+        let calls = manager.runner.calls();
+        let nft = calls
+            .iter()
+            .find(|call| call.program == Program::Nft && call.args == strings(&["-f", "-"]))
+            .expect("nft transaction");
+        String::from_utf8(nft.input.clone().expect("input")).expect("UTF-8")
+    }
+
+    #[test]
+    fn full_tunnel_redirects_uplink_dns_queries_to_tunnel_dns() {
+        let (directory, manager) = manager(FakeRunner::default());
+        let resolv = directory.path().join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 10.0.2.3\nnameserver fec0::3\n").expect("resolv.conf");
+        let manager = manager.with_resolv_conf(resolv);
+
+        manager
+            .apply(&dual_stack_dns_profile(), false)
+            .expect("apply");
+        let input = nft_input(&manager);
+        // NAT chain redirecting both families, udp and tcp, to the tunnel
+        // DNS servers of the matching family.
+        assert!(input.contains("type nat hook output priority -100"));
+        assert!(input.contains("ip daddr 10.0.2.3 udp dport 53 dnat to 10.66.66.1"));
+        assert!(input.contains("ip daddr 10.0.2.3 tcp dport 53 dnat to 10.66.66.1"));
+        assert!(input.contains("ip6 daddr fec0::3 udp dport 53 dnat to fd00::1"));
+        assert!(input.contains("ip6 daddr fec0::3 tcp dport 53 dnat to fd00::1"));
+        // No kill-switch: no filter chain.
+        assert!(!input.contains("policy drop"));
+        // The table is journaled for cleanup.
+        let state = std::fs::read_to_string(directory.path().join("state.json")).expect("state");
+        assert!(state.contains("\"firewall\":true"));
+        // Disconnect deletes the table.
+        manager.remove().expect("remove");
+        let calls = manager.runner.calls();
+        assert!(calls.iter().any(|call| {
+            call.program == Program::Nft
+                && call.args == strings(&["delete", "table", "inet", NFT_TABLE])
+        }));
+    }
+
+    #[test]
+    fn full_tunnel_with_stub_resolv_conf_creates_no_table() {
+        // The default manager fixture is a loopback stub: nothing to
+        // redirect, and no kill-switch, so no nftables table at all.
+        let (_directory, manager) = manager(FakeRunner::default());
+        manager
+            .apply(&valid_profile("0.0.0.0/0, ::/0"), false)
+            .expect("apply");
+        let calls = manager.runner.calls();
+        assert!(!calls.iter().any(|call| call.program == Program::Nft));
+    }
+
+    #[test]
+    fn kill_switch_with_uplink_dns_has_both_chains() {
+        let (directory, manager) = manager(FakeRunner::default());
+        let resolv = directory.path().join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 10.0.2.3\n").expect("resolv.conf");
+        let manager = manager.with_resolv_conf(resolv);
+
+        manager
+            .apply(&valid_profile("0.0.0.0/0, ::/0"), true)
+            .expect("apply");
+        let input = nft_input(&manager);
+        assert!(input.contains("policy drop"));
+        assert!(input.contains("ip daddr 10.0.2.3 udp dport 53 dnat to 10.66.66.1"));
+    }
+
+    #[test]
+    fn full_tunnel_skips_uplink_family_without_tunnel_dns() {
+        // valid_profile has only an IPv4 tunnel DNS server: the IPv6 uplink
+        // resolver must not be redirected to a wrong-family address.
+        let (directory, manager) = manager(FakeRunner::default());
+        let resolv = directory.path().join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 10.0.2.3\nnameserver fec0::3\n").expect("resolv.conf");
+        let manager = manager.with_resolv_conf(resolv);
+
+        manager
+            .apply(&valid_profile("0.0.0.0/0, ::/0"), false)
+            .expect("apply");
+        let input = nft_input(&manager);
+        assert!(input.contains("ip daddr 10.0.2.3 udp dport 53 dnat to 10.66.66.1"));
+        assert!(!input.contains("fec0::3"));
+    }
+
+    #[test]
+    fn app_mode_creates_no_dns_redirect() {
+        let (directory, manager, _bpf) = manager_with_bpf(FakeRunner::default());
+        let resolv = directory.path().join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 10.0.2.3\n").expect("resolv.conf");
+        let manager = manager.with_resolv_conf(resolv);
+        *manager.runner.route_get_output.lock().expect("route_get") =
+            b"10.0.2.3 dev ens6 src 10.0.2.15 uid 1000\n".to_vec();
+        let apps = Some(vec!["firefox".to_string()]);
+
+        manager
+            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps)
+            .expect("apply app mode");
+        // Application mode keeps DNS on the direct connection: no nftables
+        // table, no redirect.
+        let calls = manager.runner.calls();
+        assert!(!calls.iter().any(|call| call.program == Program::Nft));
     }
 }

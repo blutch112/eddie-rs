@@ -19,6 +19,12 @@ cleanup() {
     if [[ -n "${DBUS_PID}" ]]; then kill "${DBUS_PID}" 2>/dev/null; fi
     rm -f /tmp/eddie-rs-e2e.conf
     rm -rf /tmp/eddie-rs-e2e-client
+    # Restore the container's original resolv.conf.
+    if [[ -f /tmp/eddie-rs-e2e-resolv.orig ]]; then
+        cat /tmp/eddie-rs-e2e-resolv.orig > /etc/resolv.conf 2>/dev/null
+        rm -f /tmp/eddie-rs-e2e-resolv.orig
+    fi
+    rm -f /tmp/eddie-rs-e2e-resolv.fixture /tmp/eddie-rs-e2e-resolv.stub
     ip route del 198.51.100.0/24 dev lo >/dev/null 2>&1
 }
 trap cleanup EXIT
@@ -95,6 +101,15 @@ unset PRIVATE_KEY PEER_PRIVATE PEER_PUBLIC PRESHARED_KEY
 
 ./target/debug/eddie-rs validate --profile /tmp/eddie-rs-e2e.conf
 ip route add 198.51.100.0/24 dev lo
+
+# --- resolv.conf fixtures: in full-tunnel mode, DNS queries addressed to
+# the uplink resolvers listed here must be redirected (nftables dnat) to
+# the tunnel DNS servers; a loopback stub must trigger no redirect. The
+# file itself is never modified. ---
+cp /etc/resolv.conf /tmp/eddie-rs-e2e-resolv.orig
+printf 'nameserver 10.0.2.3\nnameserver fec0::3\nsearch .\n' > /etc/resolv.conf
+cp /etc/resolv.conf /tmp/eddie-rs-e2e-resolv.fixture
+
 ./target/debug/eddie-rs --socket "${SOCKET}" connect --profile /tmp/eddie-rs-e2e.conf --kill-switch || fail_with_logs
 # The helper applies asynchronously: retry the first status check briefly to
 # avoid a timing flake right after connect.
@@ -115,6 +130,10 @@ resolvectl dns eddie-rs0 | grep -q '10.66.66.1' || fail_with_logs
 nft list table inet eddie_rs | grep -q 'policy drop' || fail_with_logs
 nft list table inet eddie_rs | grep -Eq 'meta mark (== )?0x0*ca6c' || fail_with_logs
 nft list table inet eddie_rs | grep -q 'udp dport 51820' || fail_with_logs
+# Full-tunnel connect redirects uplink DNS queries to the tunnel DNS
+# servers (dnat chain) and leaves resolv.conf untouched.
+nft list table inet eddie_rs | grep -qF 'dnat ip to 10.66.66.1' || fail_with_logs
+cmp -s /etc/resolv.conf /tmp/eddie-rs-e2e-resolv.fixture || fail_with_logs
 
 ./target/debug/eddie-rs --socket "${SOCKET}" disconnect || fail_with_logs
 if ip link show dev eddie-rs0 >/dev/null 2>&1; then
@@ -134,7 +153,25 @@ if [[ -e /run/eddie-rs/state.json ]]; then
     echo "Root state still exists after disconnect" >&2
     fail_with_logs
 fi
+# resolv.conf was never modified by the connect/disconnect cycle.
+cmp -s /etc/resolv.conf /tmp/eddie-rs-e2e-resolv.fixture || fail_with_logs
 ip route del 198.51.100.0/24 dev lo
+
+# --- stub-mode scenario: a loopback resolv.conf triggers no redirect ---
+printf 'nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch .\n' > /etc/resolv.conf
+cp /etc/resolv.conf /tmp/eddie-rs-e2e-resolv.stub
+./target/debug/eddie-rs --socket "${SOCKET}" connect --profile /tmp/eddie-rs-e2e.conf --kill-switch || fail_with_logs
+# The kill-switch table exists but carries no DNS redirect with a stub.
+nft list table inet eddie_rs | grep -q 'policy drop' || fail_with_logs
+if nft list table inet eddie_rs | grep -q 'dnat'; then
+    echo "DNS redirect created for a loopback stub resolv.conf" >&2
+    fail_with_logs
+fi
+cmp -s /etc/resolv.conf /tmp/eddie-rs-e2e-resolv.stub || fail_with_logs
+./target/debug/eddie-rs --socket "${SOCKET}" disconnect || fail_with_logs
+cmp -s /etc/resolv.conf /tmp/eddie-rs-e2e-resolv.stub || fail_with_logs
+# Back to the uplink fixture for the remaining scenarios.
+cat /tmp/eddie-rs-e2e-resolv.fixture > /etc/resolv.conf
 
 # --- keep-lan scenario: connected subnets stay outside the tunnel ---
 ip route add 198.51.100.0/24 dev lo
@@ -145,7 +182,10 @@ ip route show table 51820 198.51.100.0/24 | grep -q 'dev lo' || fail_with_logs
 ip route show table 51820 default | grep -q 'dev eddie-rs0' || fail_with_logs
 # The Network Lock explicitly allows this subnet discovered by the helper.
 nft list table inet eddie_rs | grep -q 'daddr 198.51.100.0/24 accept' || fail_with_logs
+# keep-lan is a full-tunnel mode: the DNS redirect is present too.
+nft list table inet eddie_rs | grep -qF 'dnat ip to 10.66.66.1' || fail_with_logs
 ./target/debug/eddie-rs --socket "${SOCKET}" disconnect || fail_with_logs
+cmp -s /etc/resolv.conf /tmp/eddie-rs-e2e-resolv.fixture || fail_with_logs
 # La route LAN d'origine dans la table principale est intacte, et la table
 # dedicated table no longer contains the copy.
 ip route show 198.51.100.0/24 | grep -q 'dev lo' || fail_with_logs
@@ -179,6 +219,12 @@ fi
 # The dedicated table must be empty too (DNS pins are journaled routes).
 if ip route show table 51820 | grep -q . || ip -6 route show table 51820 | grep -q .; then
     echo "Dedicated table still has routes after failed app-mode connect" >&2
+    fail_with_logs
+fi
+# Application mode never redirects DNS, even in uplink mode: no table.
+cmp -s /etc/resolv.conf /tmp/eddie-rs-e2e-resolv.fixture || fail_with_logs
+if nft list table inet eddie_rs >/dev/null 2>&1; then
+    echo "nftables table exists in application mode" >&2
     fail_with_logs
 fi
 # An empty selection is refused client-side before anything reaches the helper.

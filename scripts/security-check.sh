@@ -80,6 +80,22 @@ require "app mark distinct from wireguard mark" 'APP_FW_MARK' src/helper/ebpf.rs
 require "uplink DNS pin count capped" 'MAX_DNS_SERVERS' src/helper/wireguard.rs
 require "resolv.conf trust checked before DNS pinning" 'group/other-writable resolv.conf' src/helper/wireguard.rs
 
+echo "=== Full-tunnel DNS (uplink queries redirected into the tunnel) ==="
+# On uplink-mode systems, applications reading resolv.conf directly send
+# DNS queries to the uplink resolvers, which the diversion rule pushes into
+# the tunnel where they never answer. The full-tunnel connect redirects
+# those queries to the tunnel DNS servers with an nftables dnat chain: no
+# file is modified (the helper sandbox ProtectSystem=strict stays intact)
+# and no query leaks to the uplink resolver. The redirect uses only
+# validated profile DNS servers and trust-checked resolv.conf parses, and
+# the table is journaled for cleanup like the Network Lock.
+require "dns redirect chain is a nat output chain" 'type nat hook output priority -100' src/helper/wireguard.rs
+require "dns redirect built in configure_nftables" 'fn configure_nftables' src/helper/wireguard.rs
+require "dns redirect discovered from trust-checked resolv.conf" 'fn discover_dns_servers' src/helper/wireguard.rs
+require "nft table journaled for cleanup" 'state.firewall = true' src/helper/wireguard.rs
+forbid "helper never rewrites resolv.conf" 'fn configure_resolv_conf|fn replace_file|ResolvConfBackup' src/helper/wireguard.rs
+require "helper sandbox keeps /etc read-only" 'ProtectSystem=strict' examples/eddie-rs-helper.service
+
 echo
 if [[ "${FAIL}" -eq 0 ]]; then
     echo "All static security tripwires passed."

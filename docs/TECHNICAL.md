@@ -389,6 +389,39 @@ servers on `eddie-rs0`, with the `~.` routing domain), so it does not
 conflict with NetworkManager's own DNS configuration, and `disconnect`
 reverts everything.
 
+## Full-tunnel DNS on uplink-mode systems
+
+The `resolvectl` configuration covers applications that resolve through
+systemd-resolved (stub-mode `resolv.conf`, e.g. `127.0.0.53`). On systems
+where `resolv.conf(5)` lists the uplink resolvers directly (cloud images,
+minimal setups), applications read the file themselves and send their
+queries to those uplink servers — which the full-tunnel diversion rule
+pushes into the tunnel, where the uplink resolvers never answer.
+
+The helper detects that mode (trust-checked `resolv.conf` parse, same
+rules as the application-mode DNS pinning: not group/other-writable,
+64 KiB cap, 8 servers cap, loopback skipped) and, in full-tunnel mode
+only, adds a `dns_nat` chain to the same atomic nftables transaction:
+`type nat hook output priority -100` with `dnat` rules redirecting each
+uplink resolver (udp and tcp, port 53, per address family) to the tunnel
+DNS server of the same family. Properties:
+
+- **no file is modified**: the helper sandbox (`ProtectSystem=strict`)
+  stays intact, and `resolv.conf` is never written by eddie-rs (on
+  resolved-managed systems, resolved itself regenerates its own uplink
+  file when the tunnel link gets DNS servers — standard behavior);
+- **no DNS leak**: queries end up at the tunnel DNS servers through the
+  tunnel, never at the uplink resolver;
+- conntrack rewrites the replies back to the original resolver address,
+  so applications see normal answers;
+- a loopback stub triggers no redirect (resolved already routes those
+  queries to the tunnel DNS); application mode keeps DNS direct by
+  design and creates no table; a family without a tunnel DNS server of
+  the same family is skipped rather than redirected to a wrong-family
+  address;
+- the table is journaled (`firewall` state) and deleted on `disconnect`,
+  exactly like the Network Lock.
+
 ## Intentional differences with Eddie
 
 - a single peer and numeric-IP endpoint, without DNS resolution;
@@ -405,7 +438,7 @@ reverts everything.
 
 ## Validation performed
 
-- 142 unit, CLI and integration tests under Podman (clippy `-D warnings`,
+- 147 unit, CLI and integration tests under Podman (clippy `-D warnings`,
   `cargo fmt --check` clean), plus the privileged E2E namespace and the
   static security tripwires — all re-run in CI on every push
   (`.github/workflows/ci.yml`, `.github/workflows/security.yml`);
@@ -416,6 +449,12 @@ reverts everything.
   application split tunneling (selected binary exits via AirVPN while
   non-selected traffic stays direct, including on Debian 12 in uplink DNS
   mode), helper restart recovery;
+- full-tunnel DNS validated on Debian 12 (uplink-mode `resolv.conf`:
+  dnat redirect created for both families, names resolved through the
+  tunnel, `https://example.com` returns 200 through the tunnel,
+  `resolv.conf` never written by the helper) and on Ubuntu 24.04 (stub
+  mode: no redirect created, resolution through resolved, 200 through
+  the tunnel);
 - release tarball installation verified in its flat layout with the
   `SHA256SUMS` check.
 
