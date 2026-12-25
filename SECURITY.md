@@ -1,0 +1,66 @@
+# eddie-rs security model
+
+> **Language:** this document is also available in [French](SECURITY.fr.md). English is the default documentation language; see [docs/TRANSLATIONS.md](docs/TRANSLATIONS.md).
+
+## Boundaries
+
+1. **User profile**: file opened with `O_NOFOLLOW`, current owner, `0600` mode, 64 KiB maximum size, strict parser, one peer, validated keys and numeric-IP endpoint. Each DNS must be covered by an `AllowedIPs` of the same family; loopback is refused.
+2. **IPC**: line-delimited JSON limited to 64 KiB, one message per connection, timeout and `SO_PEERCRED`. `allowed_uids` contains exactly one UID; an unauthorized client is refused before its request is read.
+3. **Root helper**: fixed interface `eddie-rs0`, mark `51820`, table `51820`, priority `32764` and nftables table `inet eddie_rs`. Path ancestors are root-owned and not writable by group or others. The socket is removed only if its inode is unchanged.
+4. **System execution**: no shell, canonical root-owned executables with approved ancestors, minimal environment, 15-second timeout and stderr not returned to the client. `nft` is discovered lazily and required only for the Network Lock.
+5. **Secrets**: masked `Debug` structures, zeroization on drop and WireGuard configuration in a sealed `memfd` inherited by `wg`, with no key file on disk.
+6. **Root state**: `state.json` in `0600`, written atomically before each command. It records the intent then the routes, rules, DNS, firewall and link to reconcile. No automatic cleanup of an unknown resource is performed. A `flock` on `helper.lock` forbids two concurrent instances.
+7. **AirVPN bootstrap**: RSA-4096 public key **pinned** in the binary (size checked in **bits**, not in encoded bytes), rotation proposed by the manifest refused without exception (manual rotation only, 4096 bits required), a fresh AES session key per contacted host, no HTTP redirect followed, only HTTP 200 accepted, response size capped (4 MiB by default, 16 MiB maximum), XML parsed without DTD or entity expansion with a cap of 200,000 nodes **and 64 depth levels** (iterative check), and semantically validated before generating a profile. Credentials and cache (`user.xml` containing the private keys) are read with `O_NOFOLLOW`, current owner and mandatory `0600` mode, into a `Zeroizing<Vec<u8>>` from read time; the configuration file (which controls bootstrap URLs and the RSA key) is read with `O_NOFOLLOW`, user-or-root owner and no group/other write. Parent directories must be owned by the user (or by root for the configuration) and not writable by group or others. Writes use a randomly-named temporary file in `O_CREAT|O_EXCL|O_NOFOLLOW`, forced to `0600` after `fstat`, then atomic rename; an existing directory is never chmod'ed. Secrets are zeroized (`Zeroizing`, `Drop`), their `Debug` is masked and credentials TOML errors reproduce no source excerpt.
+
+## AirVPN bootstrap: accepted residual risks
+
+Eddie's protocol relies on HTTP without TLS with an RSA PKCS#1 v1.5 + AES-256-CBC envelope **without MAC**, the same key and IV in both directions. Since the AirVPN endpoints do not present a valid certificate for their names/IPs, strict HTTPS is not usable there as-is (verified finding). The client's choices:
+
+- **What is protected**: since the RSA key is pinned, an active attacker on the HTTP channel cannot decrypt the credentials (they are in `D`, encrypted with a session key wrapped for the real AirVPN key) nor forge an arbitrary answer without breaking RSA or AES. Eddie's flaw that accepted a **new RSA key coming from the manifest** is closed: any rotation is refused, so an attacker cannot substitute their own key to recover the credentials at the next login.
+- **What remains risky**: AES-CBC without MAC is malleable and **XML validation is not proof of authenticity** (targeted modifications of the decrypted XML are not cryptographically detectable; strict parsing, caps and profile validations reduce the impact without eliminating it); an on-path attacker can block or corrupt answers (denial of service); confidentiality rests on RSA PKCS#1 v1.5 and AES-CBC, not on TLS. An evolution towards AEAD with distinct nonces per direction would require a change on the AirVPN server side.
+- **Options**: `require_tls = true` only uses `https://` URLs with strict TLS verification (custom bootstrap); a legitimate key rotation is done manually with `rsa_modulus`/`rsa_exponent` (RSA-4096 required).
+- **`act=connect` fail-closed**: unlike Eddie (which deliberately ignores failures), unreadable credentials, network error, invalid XML or unexpected root **block** the connection; only an explicit server refusal (`message`) was already blocking. The `skip_connect_check = true` setting only disables the network call: comparing the cache login with the credentials is still performed when those are readable. This check is not a security barrier anyway: the WireGuard handshake remains the only effective mechanism.
+- **Cache**: the manifest and the user node are fetched before any write, the user is written before the manifest, and `servers --refresh` no longer persists a manifest alone (display only): the cache is only written by `login`, as a pair. Documented residual window: a crash between the two writes can leave a mixed pair, mitigated by the login comparison and `force_reauth_ts`. `force_reauth_ts` blocks profile generation and `next_update` **blocks `connect`** in normal mode (computed in i128 without overflow); only `skip_connect_check` allows a stale cache offline.
+- **Address validation**: endpoints without loopback, private, link-local, broadcast, multicast, ULA nor IPv4-mapped (documentation/CGNAT ranges not filtered, documented choice); interface addresses in `/32` or `/128` without loopback, unspecified, multicast nor link-local; non-numeric `ips_entry` entries = unusable server; `support_ipv4`/`support_ipv6` flags respected.
+- **Accepted and documented limits**: resolution of intermediate components of parent paths remains that of the kernel (no `openat2`/`RESOLVE_NO_SYMLINKS` at this stage; exploitation assumes a local attacker who already has write rights in the ancestors); CBC padding timing offers no demonstrable remote oracle (fresh session key per attempt, generic errors); the login remains visible in `Debug` (it is not a secret in the password sense).
+- **Validation on the real service with a real account (Fedora 45 VM)**: successful login, real 252-server manifest with 3 WireGuard UDP modes, profile generated with an account key, real WireGuard handshake with bidirectional traffic, IPv4 and IPv6 exits via AirVPN and AirVPN DNS applied. Earlier, with dummy credentials: RSA/AES envelope accepted, `version = "305"` required ("Incompatible version" otherwise), `software` not filtered, authentication reached ("Wrong login/password"). The helper was also validated on this VM (apply and cleanup of a bounded dummy tunnel, default route and connectivity preserved).
+- **Remaining limits**: no test of the Network Lock (`--kill-switch`) on a real VM (cutoff risk) nor of NetworkManager. LAN exceptions inside the full tunnel are now handled by `--keep-lan` (see below), covered by unit tests and the E2E namespace scenario; it has not been exercised on the real VM.
+
+## Routing and rollback
+
+All `AllowedIPs` routes are added with `ip route add` in the dedicated table `51820`, never with `replace` in the main table. WireGuard packets marked `0xca6c` bypass this table and keep their original physical route, even if an `AllowedIPs` overlaps the endpoint.
+
+On failure, the helper only tries to remove the recorded resources. The Network Lock is removed last: if a critical step fails, the link and firewall are kept to avoid a silent fallback to the normal network. Apply, rollback and persistence errors are aggregated without short-circuiting, the `degraded` state is kept and `disconnect` must be re-run.
+
+## Network Lock
+
+The Network Lock is disabled by default. When requested, a single `nft -f -` transaction installs an `output` chain with `policy drop` before the routes and DNS. It only allows:
+
+- loopback;
+- the `eddie-rs0` interface;
+- outside the tunnel, the flow with mark `0xca6c`, to the endpoint IP and its exact UDP port;
+- with `--keep-lan`, each directly-connected subnet discovered by the helper (`ip`/`ip6 daddr <subnet> accept`).
+
+This can interrupt LAN, DHCP and other communications. Removal restores nftables and DNS first, then deletes the recorded routes, rules and link.
+
+## `--keep-lan`
+
+Disabled by default. When requested, the **root helper discovers the directly-connected subnets itself**: `ip -o route show table main scope link` for IPv4 and IPv6, before any firewall or route change; the client supplies no prefix. Discovery is capped at 64 subnets (refused beyond), deduplicated, excludes the tunnel interface and validates device names (alphanumeric, `_`, `-`, `.`, 64 characters maximum); default routes and lines without a `dev` are ignored.
+
+Each discovered subnet is added to the dedicated table `51820` via its physical device, and **wins on an exact prefix match** with an `AllowedIP` (no tunnel route is added for that prefix). With the Network Lock, an nftables accept rule is added per discovered subnet. All these routes are recorded in `state.json` and removed on `disconnect`; the main table is never modified. Only `scope link` routes are considered: a LAN reachable through a gateway (not directly connected) is not preserved.
+
+## Validation performed and limits
+
+- 96 unit and CLI tests pass under Podman; Clippy passes with `-D warnings` and `cargo fmt --check` is clean.
+- The E2E script validates in a disposable namespace the WireGuard creation, IPv4/IPv6 addresses, dedicated policy routing, resolved, the nftables transaction and the cleanup.
+- The E2E also checks that a pre-existing LAN route overlapping `AllowedIPs` stays in the main table during and after the tunnel, and that a `--keep-lan --kill-switch` scenario copies the connected subnet into the dedicated table via its physical device, allows it in nftables, and removes the copy on disconnect while the original route stays intact.
+- The AirVPN module is validated by fixtures and a **mock server** that opens the RSA envelope, decrypts the parameters (`act`, `login`, `password`, `software`…) and encrypts its answers with the client's session key, including **through a real local HTTP server** to cover the transport; the tests also cover the NIST AES-256-CBC vectors, padding, corrupted or oversized answers, redirects, refused RSA rotations, file and directory permissions, secret leaks in `Debug` and TOML errors, invalid generated profiles (loopback/private/link-local/mapped endpoint, missing DNS, invalid keys, non-host interface prefix) and the fail-closed `act=connect`.
+- An independent review of the module led to fixing: fail-open `act=connect`, `Debug` exposing secrets, source excerpts in TOML errors, unprotected configuration read, improvable cache write, missing cache freshness, silently filtered `ips_entry` entries and incomplete endpoint validation.
+- **Real-account validation on a Fedora 45 VM**: login, real manifest (252 servers), profile generation, real WireGuard handshake with bidirectional traffic, IPv4/IPv6 exits and AirVPN DNS applied; helper apply and cleanup validated on the same VM.
+- Still to validate on a disposable machine: the Network Lock (`--kill-switch`) in real conditions, NetworkManager and the hardened systemd service.
+- The sequential helper avoids races between its own clients, but does not protect against another root administrator modifying the same resources.
+- Rust does not by itself fix logic or configuration errors.
+
+## Reporting
+
+Do not publish a profile containing a real private key. Provide a dummy profile and the relevant code lines.
