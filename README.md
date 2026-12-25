@@ -49,6 +49,7 @@ The helper **never spawns a shell**. Executables are looked up in fixed system l
 - mandatory DNS, covered by `AllowedIPs` and restored on disconnect;
 - IPv4/IPv6 routes exclusively in the dedicated table, never replacing the main table;
 - `--keep-lan` option: directly-connected subnets, discovered by the root helper itself, stay outside the tunnel (LAN wins on exact prefix match, nftables accept rules with the kill switch);
+- **application split tunneling** (`eddie-rs apps` + `connect --apps`): only the selected applications use the VPN, everything else (DNS included) stays direct. An interactive checkbox list of installed applications (from `.desktop` files), a fixed hand-assembled eBPF program marks the sockets of selected processes by name (comm) at creation, and a `fwmark` policy rule diverts only that traffic into the tunnel table;
 - optional, atomic nftables Network Lock (`--kill-switch`), removed last to preserve a fail-closed state if cleanup fails;
 - root state journaled before each command, aggregated rollback and `degraded` status on residual resources;
 - `flock` lock preventing two helpers from sharing the same state;
@@ -64,7 +65,7 @@ The helper **never spawns a shell**. Executables are looked up in fixed system l
 - **logging** for debugging: `-v`/`-vv`/`-vvv` on stderr and `--log-file <path>` (mode `0600`), without any secret;
 - AirVPN bootstrap with **pinned** RSA key, manifest key rotations refused by default, no HTTP redirect followed, bounded responses and strict XML;
 - credentials and key cache in `0600` with `O_NOFOLLOW`, secrets zeroized;
-- 118 tests: unit tests with a fake system executor, a mock AirVPN server replaying the encrypted protocol, CLI/integration tests and a privileged E2E in a disposable namespace;
+- 137 tests: unit tests with a fake system executor, a mock AirVPN server replaying the encrypted protocol, CLI/integration tests and a privileged E2E in a disposable namespace;
 - CI workflow (format, clippy `-D warnings`, tests), **security workflow** (static tripwires, runtime invariants, `cargo-audit`, gitleaks — see `.github/workflows/security.yml`) and release workflow (tagged `v*` builds, checksums and publishes the release tarball); contribution guide in `CONTRIBUTING.md`.
 
 ## Runtime prerequisites
@@ -72,6 +73,7 @@ The helper **never spawns a shell**. Executables are looked up in fixed system l
 - Linux with WireGuard in the kernel;
 - `iproute2`, `wireguard-tools` and `systemd-resolved`;
 - `nftables` only if the Network Lock is used;
+- kernel **>= 5.8** with **cgroup v2** (`CONFIG_CGROUP_BPF`) only for application split tunneling (`connect --apps`);
 - a dedicated group, e.g. `eddie-rs`, to authorize the socket without giving root to users.
 
 ## Building and testing with Podman
@@ -139,14 +141,16 @@ Then reconnect your user session (group membership) and run `eddie-rs init` (see
 | `eddie-rs init [--login <login>] [--password-stdin] [--force] [--no-login]` | Write the AirVPN credentials (hidden prompt), then authenticate |
 | `eddie-rs login` | Authenticate and cache the manifest and the account keys |
 | `eddie-rs servers [--country <code>] [--search <text>] [--limit <n>] [--refresh]` | List AirVPN servers in a table, with filters |
-| `eddie-rs connect [server\|cc] [--key <name>] [--port <udp>] [--keep-lan] [--kill-switch]` | Connect: fastest server overall, fastest in country `cc`, or a given server |
-| `eddie-rs connect --profile <file> [--keep-lan] [--kill-switch]` | Connect with a local WireGuard `.conf` profile |
+| `eddie-rs connect [server\|cc] [--key <name>] [--port <udp>] [--keep-lan] [--kill-switch] [--apps]` | Connect: fastest server overall, fastest in country `cc`, or a given server |
+| `eddie-rs connect --profile <file> [--keep-lan] [--kill-switch] [--apps]` | Connect with a local WireGuard `.conf` profile |
 | `eddie-rs disconnect` | Remove the tunnel and restore DNS, routes and firewall |
 | `eddie-rs status` | Show the tunnel state without revealing keys |
 | `eddie-rs validate --profile <file>` | Validate a local `.conf` profile without connecting |
 | `eddie-rs profiles` | List the account's WireGuard keys and the default marker |
 | `eddie-rs profiles default <name> \| --clear` | Set or clear the default WireGuard key |
 | `eddie-rs account` | Show account information (read-only, no secrets) |
+| `eddie-rs apps` | Interactive checkbox list of installed applications to route via the VPN |
+| `eddie-rs apps list \| enable <names...> \| disable <names...> \| clear` | Show or edit the application selection |
 
 Global options: `--socket <path>` (helper Unix socket, default `/run/eddie-rs/helper.sock`), `--config <file>` (AirVPN configuration file, default `~/.config/eddie-rs/airvpn.toml`, `$XDG_CONFIG_HOME` respected), `-v`/`-vv`/`-vvv` (logging verbosity: info, debug, trace) and `--log-file <path>` (debug log file, mode `0600`).
 
@@ -198,7 +202,7 @@ eddie-rs status
 eddie-rs disconnect
 ```
 
-`connect` options: `--key <name>` (AirVPN key name; default: the `key` configuration setting, else `Default`, else the only available key; duplicated keys are refused), `--port <udp>` (default: first WireGuard mode of the manifest), `--keep-lan`, `--kill-switch`. `--profile` conflicts with the server argument.
+`connect` options: `--key <name>` (AirVPN key name; default: the `key` configuration setting, else `Default`, else the only available key; duplicated keys are refused), `--port <udp>` (default: first WireGuard mode of the manifest), `--keep-lan`, `--kill-switch`, `--apps` (application split tunneling, see below; conflicts with `--kill-switch` and `--keep-lan`). `--profile` conflicts with the server argument.
 
 **Automatic selection.** With no argument, or with a 2-letter country code, `connect` selects the server automatically among usable candidates (valid entry IPs, not flagged as closed). Selection ranks by **measured RTT**: the `ping` binary probes a shortlist of 12 servers concurrently, each probe bounded to a few seconds, without a shell and without root. If `ping` is unavailable or no probe answers, a **load heuristic** falls back (fewest current users, then highest AirVPN base score). The chosen server, country and selection reason are printed. Automatic selection requires a determined key: `--key`, the configured default (see below), or the account's only key. "Fastest" approximates "nearest": no geographic distance data is used, only network latency. Validated on the real service: Menkalinan selected overall at 31.5 ms, Kaveh at 54.6 ms for country `ch`.
 
@@ -233,6 +237,37 @@ Disabled by default. When enabled:
 - all these routes are recorded in the root state and removed on `disconnect`; the original main-table routes are never modified.
 
 Only directly-connected (`scope link`) subnets are preserved: a LAN reachable through a gateway is not.
+
+### Application split tunneling: `apps` and `connect --apps`
+
+By default the tunnel carries **all** traffic. With `--apps`, only the applications you selected use the VPN; everything else — including DNS — stays on the direct connection.
+
+```bash
+eddie-rs apps                    # interactive checkbox list of installed applications
+eddie-rs apps list               # table: application, process name, VPN yes/no
+eddie-rs apps enable firefox chromium
+eddie-rs apps disable chromium
+eddie-rs apps clear
+eddie-rs connect --apps          # connect: only selected applications use the VPN
+eddie-rs connect ch --apps       # works with automatic server selection too
+```
+
+How it works:
+
+- `eddie-rs apps` scans the standard XDG `.desktop` directories and shows an interactive checkbox list (requires a terminal). The selection (process names) is saved in `apps.toml` next to your AirVPN configuration, mode `0600`.
+- On `connect --apps`, the root helper loads a **fixed, hand-assembled eBPF program** (16 instructions, no user-supplied bytecode) and attaches it to the root cgroup v2 at the socket-creation hook. For every new socket, the program looks up the process name (comm, 15 characters max) in a hash map holding your selection and, on match, sets the socket mark `0xca6d`.
+- A policy rule `fwmark 0xca6d lookup 51820` (priority 32764, IPv4 and IPv6) diverts only marked traffic into the WireGuard table. Unmarked traffic never touches the tunnel.
+- The helper keeps the program and map descriptors open for the session and detaches the program on `disconnect`. The attach uses `BPF_F_ALLOW_OVERRIDE`, so a program left behind by a crashed or restarted helper is **replaced** (never stacked) on the next `connect --apps`.
+
+Limitations, by design:
+
+- matching is on the **process name** (comm), not the binary path: two different binaries with the same process name are treated identically, and wrapper launchers (flatpak, snap, `env` wrappers) may show a different name than expected — check `eddie-rs apps list` (column "Binary (process name)");
+- only **new** sockets are marked: restart an application after connecting if it was already running;
+- `--apps` refuses `--kill-switch` and `--keep-lan` (the Network Lock would block the direct traffic of non-selected applications); the two features are mutually exclusive;
+- DNS stays on the direct connection in app mode: the system resolver is not a selected application;
+- requires kernel >= 5.8 with cgroup v2; the helper service carries `CAP_BPF` and `CAP_PERFMON` for this feature (see [SECURITY.md](SECURITY.md)).
+
+Validated on the real service (Fedora 45 VM, real account): a selected test binary exits through the AirVPN IP while a non-selected `curl` keeps the real public IP, across connect/disconnect cycles and helper restarts.
 
 ### Other commands
 
