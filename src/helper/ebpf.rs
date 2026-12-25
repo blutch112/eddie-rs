@@ -78,6 +78,7 @@ const BPF_LD_DW_IMM: u8 = 0x18;
 const BPF_JMP_CALL: u8 = 0x85;
 const BPF_JMP_JEQ_K: u8 = 0x15;
 const BPF_STX_MEM_W: u8 = 0x63;
+const BPF_STX_MEM_DW: u8 = 0x7B;
 const BPF_JMP_EXIT: u8 = 0x95;
 const BPF_PSEUDO_MAP_FD: u8 = 1;
 
@@ -123,11 +124,22 @@ impl Insn {
 
 /// Builds the fixed marking program. `map_fd` is patched into the
 /// pseudo-map-fd load instruction.
+///
+/// The 16-byte comm buffer is zeroed before the `bpf_get_current_comm`
+/// call: on older kernels (verified on 6.1) the helper uses `strscpy`,
+/// which stops at the NUL and leaves the rest of the buffer untouched, so
+/// the map key would contain stack garbage and never match the NUL-padded
+/// keys built by [`comm_key`](crate::profile::comm_key). Pre-zeroing makes
+/// the key deterministic on every kernel; on newer kernels that fully
+/// initialize the buffer the stores are simply overwritten.
 pub fn build_program(map_fd: RawFd) -> Vec<Insn> {
     vec![
         Insn::new(BPF_MOV64_REG, 6, 1, 0, 0),  // r6 = r1 (save ctx)
         Insn::new(BPF_MOV64_REG, 1, 10, 0, 0), // r1 = r10 (frame pointer)
         Insn::new(BPF_ADD64_IMM, 1, 0, 0, -(COMM_LEN as i32)), // r1 -= 16 (buf)
+        Insn::new(BPF_MOV64_IMM, 2, 0, 0, 0),  // r2 = 0
+        Insn::new(BPF_STX_MEM_DW, 10, 2, -(COMM_LEN as i16), 0), // *(u64*)(r10-16) = 0
+        Insn::new(BPF_STX_MEM_DW, 10, 2, -8, 0), // *(u64*)(r10-8) = 0
         Insn::new(BPF_MOV64_IMM, 2, 0, 0, COMM_LEN as i32), // r2 = 16
         Insn::new(BPF_JMP_CALL, 0, 0, 0, BPF_FUNC_GET_CURRENT_COMM as i32), // call get_current_comm
         Insn::new(BPF_LD_DW_IMM, 1, BPF_PSEUDO_MAP_FD, 0, map_fd), // r1 = map fd
@@ -424,20 +436,29 @@ mod tests {
     fn program_is_fixed_and_patches_only_the_map_fd() {
         let a = build_program(100);
         let b = build_program(200);
-        assert_eq!(a.len(), 16);
+        assert_eq!(a.len(), 19);
         assert_eq!(a.len(), b.len());
         let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
         // Only the pseudo map fd load instruction differs.
-        assert_eq!(diffs, vec![5]);
-        assert_eq!(a[5].imm, 100);
-        assert_eq!(b[5].imm, 200);
+        assert_eq!(diffs, vec![8]);
+        assert_eq!(a[8].imm, 100);
+        assert_eq!(b[8].imm, 200);
+        // The comm buffer is zeroed before the helper call so the map key
+        // is deterministic even on kernels whose get_current_comm does not
+        // pad the buffer (strscpy semantics, verified on 6.1).
+        assert_eq!(a[3].code, BPF_MOV64_IMM);
+        assert_eq!(a[3].imm, 0);
+        assert_eq!(a[4].code, BPF_STX_MEM_DW);
+        assert_eq!(a[4].off, -(COMM_LEN as i16));
+        assert_eq!(a[5].code, BPF_STX_MEM_DW);
+        assert_eq!(a[5].off, -8);
         // The mark store targets bpf_sock.mark at offset 16.
-        assert_eq!(a[13].code, BPF_STX_MEM_W);
-        assert_eq!(a[13].off, BPF_SOCK_MARK_OFFSET);
-        assert_eq!(a[12].imm, APP_FW_MARK as i32);
+        assert_eq!(a[16].code, BPF_STX_MEM_W);
+        assert_eq!(a[16].off, BPF_SOCK_MARK_OFFSET);
+        assert_eq!(a[15].imm, APP_FW_MARK as i32);
         // The program always allows socket creation and exits cleanly.
-        assert_eq!(a[14].imm, 1);
-        assert_eq!(a[15].code, BPF_JMP_EXIT);
+        assert_eq!(a[17].imm, 1);
+        assert_eq!(a[18].code, BPF_JMP_EXIT);
     }
 
     #[test]
