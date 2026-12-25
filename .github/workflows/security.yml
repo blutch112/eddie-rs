@@ -49,7 +49,7 @@ jobs:
           tool: cargo-audit
 
       - name: Audit dependencies against the RustSec advisory database
-        run: cargo audit --locked
+        run: cargo audit
 
   secrets:
     name: Secret scanning (gitleaks)
