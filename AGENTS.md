@@ -17,13 +17,10 @@ Never install Rust globally. Everything runs in a pinned Podman container:
 
 ```bash
 podman build -t localhost/eddie-rs-dev:1.93.0 -f Containerfile .
-podman run --rm --env CARGO_HOME=/cache/cargo \
-  --volume eddie-rs-cargo-cache:/cache/cargo:Z \
-  --volume "$PWD":/src:Z --workdir /src \
-  localhost/eddie-rs-dev:1.93.0 \
-  bash -c "cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test --all-targets"
-bash scripts/podman-e2e.sh   # privileged E2E: helper, WireGuard, DNS, nftables
-bash scripts/podman-build.sh # release binaries
+bash scripts/podman-test.sh    # fmt, clippy -D warnings, full test suite
+bash scripts/podman-e2e.sh     # privileged E2E: helper, WireGuard, DNS, nftables
+bash scripts/podman-build.sh   # static musl release binaries in target/release/
+bash scripts/security-check.sh # static security tripwires
 ```
 
 Before finishing any change: `cargo fmt`, `cargo clippy --all-targets -- -D
@@ -34,6 +31,8 @@ touching security-sensitive code. CI (`.github/workflows/`: ci.yml,
 security.yml, release.yml) must stay green and be updated when the process
 evolves; security invariants live in `scripts/security-check.sh` and
 `tests/security.rs` and must be updated with any security property change.
+Keep `README.md`, `SECURITY.md`, `docs/TECHNICAL.md` and the documented test
+counts in sync with behavior changes.
 
 ## Architecture
 
@@ -42,9 +41,19 @@ evolves; security invariants live in `scripts/security-check.sh` and
   generator and tests.
 - `src/helper/` — root helper (single UID via `SO_PEERCRED`, no shell, fixed
   executable paths, journaled state, fail-closed cleanup).
+- `src/helper/ebpf.rs` — fixed hand-assembled eBPF socket-marking program
+  for application split tunneling (19 instructions, comm buffer pre-zeroed
+  for kernel 6.1 strscpy semantics; legacy BPF_PROG_ATTACH with kept fds).
+- `src/helper/wireguard.rs` — tunnel apply/cleanup: dedicated routing table,
+  policy rules, Network Lock and full-tunnel DNS redirect (nftables),
+  uplink DNS pinning in application mode, journaled state.
+- `src/apps.rs` — application split-tunneling selection (XDG .desktop scan,
+  interactive UI, `apps.toml`).
 - `src/airvpn/` — AirVPN protocol (pinned RSA-4096 bootstrap, fail-closed
   `act=connect`, protected 0600 files).
 - `src/selector.rs` — automatic fastest-server selection.
+- `src/logging.rs` — dual-sink logging (stderr verbosity + optional 0600
+  log file); never logs secrets.
 - `src/i18n.rs` + `src/i18n/catalog/` — runtime i18n (English source,
   exact-match catalogs).
 - `src/completions.rs` — completion script generation only (pre-generated
@@ -60,6 +69,15 @@ evolves; security invariants live in `scripts/security-check.sh` and
 - No security regression: helper stays single-UID, no shell, no
   client-supplied arbitrary routes/paths/commands; `--keep-lan` discovery
   stays helper-side only; fail-closed behavior is preserved.
+- The helper sandbox stays intact: `ProtectSystem=strict` in
+  `examples/eddie-rs-helper.service` keeps `/etc` read-only for the helper.
+  **The helper never writes system files** — `resolv.conf` included. DNS and
+  routing fixes go through netlink/nftables (CAP_NET_ADMIN), not file
+  writes. The full-tunnel DNS redirect (`dns_nat` dnat chain) must stay:
+  full-tunnel mode only, built from the validated profile DNS servers and
+  the trust-checked `resolv.conf` parse, no leak to the uplink resolver,
+  no redirect for loopback stubs or in application mode, table journaled
+  and removed on disconnect.
 - Never log or print credentials, private/preshared keys, XML bodies or IPC
   payloads. Secret files are written 0600, `O_NOFOLLOW`, atomic rename.
 - User-facing strings: English source wrapped in `tr!`/`trf!`, with a catalog
@@ -67,5 +85,12 @@ evolves; security invariants live in `scripts/security-check.sh` and
 - Do not commit real account identifiers, key names or exit IPs in docs or
   tests; use documentation ranges (192.0.2.0/24, 198.51.100.0/24,
   203.0.113.0/24).
+- Releases: binaries are **static musl** (`x86_64-unknown-linux-musl` with
+  `-C relocation-model=static`, built in the pinned container or by
+  `.github/workflows/release.yml` — never linked against the CI host glibc,
+  which breaks older distributions). `Cargo.toml` `version` must match the
+  git tag, and `eddie-rs --version` must be verified against the tag before
+  publishing. Tagging `v*` triggers the release workflow (tests, static
+  build, tarball + `SHA256SUMS`, GitHub release).
 - Commits and issues are written in English. Do not commit or push unless
   explicitly asked.
