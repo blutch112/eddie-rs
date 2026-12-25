@@ -26,7 +26,6 @@ fail_with_logs() {
     echo "E2E failure; non-sensitive network diagnostics:" >&2
     ./target/debug/eddie-rs --socket "${SOCKET}" status >&2 || true
     ip rule show pref 32764 >&2 || true
-    ip rule show pref 32763 >&2 || true
     ip route show 198.51.100.0/24 >&2 || true
     ip route show table 51820 198.51.100.0/24 >&2 || true
     resolvectl dns eddie-rs0 >&2 || true
@@ -151,84 +150,6 @@ nft list table inet eddie_rs | grep -q 'daddr 198.51.100.0/24 accept' || fail_wi
 ip route show 198.51.100.0/24 | grep -q 'dev lo' || fail_with_logs
 if ip route show table 51820 198.51.100.0/24 | grep -q .; then
     echo "LAN copy still exists in the dedicated table after disconnect" >&2
-    fail_with_logs
-fi
-ip route del 198.51.100.0/24 dev lo
-
-# --- split tunnel include scenario: only the listed prefix uses the tunnel ---
-./target/debug/eddie-rs --socket "${SOCKET}" connect --profile /tmp/eddie-rs-e2e.conf --only 198.51.100.0/24 || fail_with_logs
-# The included prefix is routed via the tunnel in the dedicated table.
-ip route show table 51820 198.51.100.0/24 | grep -q 'dev eddie-rs0' || fail_with_logs
-# Real kernel lookup: the included prefix resolves via the tunnel...
-ip route get 198.51.100.1 | grep -q 'dev eddie-rs0' || fail_with_logs
-# ...while any other destination falls through to the main table (this
-# namespace has no default route: the lookup fails instead of using the
-# tunnel, which proves the fall-through).
-if ip route get 203.0.113.1 2>&1 | grep -q 'eddie-rs0'; then
-    echo "Non-included traffic leaked into the tunnel" >&2
-    fail_with_logs
-fi
-# No default route in the dedicated table.
-if ip route show table 51820 default | grep -q .; then
-    echo "Default route present in the dedicated table in include mode" >&2
-    fail_with_logs
-fi
-# Only the IPv4 diversion rule exists (the inclusion list is IPv4-only).
-ip rule show pref 32764 | grep -q . || fail_with_logs
-if ip -6 rule show pref 32764 | grep -q .; then
-    echo "Unexpected IPv6 diversion rule in IPv4-only include mode" >&2
-    fail_with_logs
-fi
-# DNS is deliberately left on the direct connection in include mode.
-if resolvectl dns eddie-rs0 2>/dev/null | grep -q '10.66.66.1'; then
-    echo "DNS configured on the tunnel in include mode" >&2
-    fail_with_logs
-fi
-./target/debug/eddie-rs --socket "${SOCKET}" disconnect || fail_with_logs
-if ip rule show pref 32764 | grep -q .; then
-    echo "Diversion rule still exists after include-mode disconnect" >&2
-    fail_with_logs
-fi
-if ip route show table 51820 2>/dev/null | grep -q .; then
-    echo "Routes still exist in the dedicated table after include-mode disconnect" >&2
-    fail_with_logs
-fi
-
-# Refusals (fail-closed, before any system change): include + kill-switch,
-# and a default route inside a split list.
-if ./target/debug/eddie-rs --socket "${SOCKET}" connect --profile /tmp/eddie-rs-e2e.conf --only 198.51.100.0/24 --kill-switch >/dev/null 2>&1; then
-    echo "include + kill-switch was not refused" >&2
-    fail_with_logs
-fi
-if ./target/debug/eddie-rs --socket "${SOCKET}" connect --profile /tmp/eddie-rs-e2e.conf --only 0.0.0.0/0 >/dev/null 2>&1; then
-    echo "default route in --only was not refused" >&2
-    fail_with_logs
-fi
-if ./target/debug/eddie-rs --socket "${SOCKET}" connect --profile /tmp/eddie-rs-e2e.conf --except ::/0 >/dev/null 2>&1; then
-    echo "default route in --except was not refused" >&2
-    fail_with_logs
-fi
-if [[ -e /run/eddie-rs/state.json ]]; then
-    echo "Root state exists after refused split applies" >&2
-    fail_with_logs
-fi
-
-# --- split tunnel exclude scenario: listed prefixes stay on the direct link ---
-ip route add 198.51.100.0/24 dev lo
-./target/debug/eddie-rs --socket "${SOCKET}" connect --profile /tmp/eddie-rs-e2e.conf --except 198.51.100.0/24 --kill-switch || fail_with_logs
-# The exclusion rule is installed at its dedicated priority.
-ip rule show pref 32763 | grep -q '198.51.100.0/24' || fail_with_logs
-# Real kernel lookups: the excluded prefix resolves via the main table
-# (dev lo here), everything else via the tunnel.
-ip route get 198.51.100.1 | grep -q 'dev lo' || fail_with_logs
-ip route get 203.0.113.1 | grep -q 'dev eddie-rs0' || fail_with_logs
-# The Network Lock allows the excluded prefix outside the tunnel.
-nft list table inet eddie_rs | grep -q 'daddr 198.51.100.0/24 accept' || fail_with_logs
-# DNS still goes through the tunnel in exclude mode.
-resolvectl dns eddie-rs0 | grep -q '10.66.66.1' || fail_with_logs
-./target/debug/eddie-rs --socket "${SOCKET}" disconnect || fail_with_logs
-if ip rule show pref 32763 | grep -q .; then
-    echo "Exclusion rule still exists after disconnect" >&2
     fail_with_logs
 fi
 ip route del 198.51.100.0/24 dev lo

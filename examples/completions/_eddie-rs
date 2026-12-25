@@ -80,8 +80,6 @@ _arguments "${_arguments_options[@]}" : \
 '--profile=[Local WireGuard .conf profile instead of an AirVPN server]: :_files' \
 '--key=[AirVPN key name (default\: configured key or single key)]: :_default' \
 '--port=[WireGuard UDP port (default\: first mode of the manifest)]: :_default' \
-'(--except --kill-switch --keep-lan)--only=[Split tunnel\: route only these prefixes (comma-separated CIDRs or IPs) through the VPN; all other traffic including DNS stays on the direct connection]:PREFIXES:_default' \
-'(--only)--except=[Split tunnel\: route everything through the VPN except these prefixes (comma-separated CIDRs or IPs), which stay on the direct connection]:PREFIXES:_default' \
 '--socket=[Unix socket of the root helper]: :_files' \
 '--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
 '--log-file=[Write debug logs to this file (mode 0600)]: :_files' \

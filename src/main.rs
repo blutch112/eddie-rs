@@ -14,7 +14,6 @@ use eddie_rs::airvpn::{
 use eddie_rs::cli::build_cli;
 use eddie_rs::client::Client;
 use eddie_rs::error::{Error, Result};
-use eddie_rs::ipc::SplitConfig;
 use eddie_rs::selector::{self, Selection, SelectionReason};
 use eddie_rs::{profile, tr, trf};
 
@@ -63,9 +62,8 @@ fn run() -> Result<()> {
         Some(("connect", args)) => {
             let keep_lan = args.get_flag("keep-lan");
             let kill_switch = args.get_flag("kill-switch");
-            let split = split_config_from_args(args)?;
             if let Some(path) = args.get_one::<PathBuf>("profile") {
-                command_connect_profile(&client, path, keep_lan, kill_switch, split)
+                command_connect_profile(&client, path, keep_lan, kill_switch)
             } else {
                 command_connect(
                     &config_path,
@@ -75,7 +73,6 @@ fn run() -> Result<()> {
                     args.get_one::<u16>("port").copied(),
                     keep_lan,
                     kill_switch,
-                    split,
                 )
             }
         }
@@ -507,57 +504,6 @@ fn print_selection(selection: &Selection) {
     }
 }
 
-/// Builds the split-tunnel intent from the parsed `connect` arguments.
-/// Clap already enforces the option conflicts; this only maps the values.
-fn split_config_from_args(args: &ArgMatches) -> Result<SplitConfig> {
-    if let Some(prefixes) = args.get_one::<Vec<ipnet::IpNet>>("only") {
-        return Ok(SplitConfig::Include {
-            prefixes: prefixes.clone(),
-        });
-    }
-    if let Some(prefixes) = args.get_one::<Vec<ipnet::IpNet>>("except") {
-        return Ok(SplitConfig::Exclude {
-            prefixes: prefixes.clone(),
-        });
-    }
-    Ok(SplitConfig::Full)
-}
-
-/// Prints the user-facing confirmation of the active split-tunnel mode.
-fn print_split_notice(split: &SplitConfig) {
-    match split {
-        SplitConfig::Full => {}
-        SplitConfig::Include { prefixes } => {
-            let joined = prefixes
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!(
-                "{}",
-                trf!(
-                    "Split tunnel active: only {0} go through the VPN; all other traffic including DNS uses the direct connection.",
-                    joined
-                )
-            );
-        }
-        SplitConfig::Exclude { prefixes } => {
-            let joined = prefixes
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!(
-                "{}",
-                trf!(
-                    "Split tunnel active: {0} use the direct connection; everything else goes through the VPN.",
-                    joined
-                )
-            );
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn command_connect(
     config_path: &Option<PathBuf>,
@@ -567,7 +513,6 @@ fn command_connect(
     port: Option<u16>,
     keep_lan: bool,
     kill_switch: bool,
-    split: SplitConfig,
 ) -> Result<()> {
     let ctx = load_connect_context(config_path)?;
 
@@ -634,7 +579,7 @@ fn command_connect(
     tracing::info!(server = %server_name, "profile generated, applying through helper");
 
     println!("{}", trf!("Generated profile: {0}", profile.summary()));
-    let message = helper.apply(profile, kill_switch, keep_lan, split.clone())?;
+    let message = helper.apply(profile, kill_switch, keep_lan)?;
     println!("{}", eddie_rs::i18n::tr(&message));
     if keep_lan {
         println!(
@@ -648,7 +593,6 @@ fn command_connect(
             tr!("Network Lock active: traffic outside the tunnel is blocked except loopback, endpoint and preserved LAN.")
         );
     }
-    print_split_notice(&split);
     Ok(())
 }
 
@@ -657,10 +601,9 @@ fn command_connect_profile(
     path: &std::path::Path,
     keep_lan: bool,
     kill_switch: bool,
-    split: SplitConfig,
 ) -> Result<()> {
     let profile = profile::read_file(path)?;
-    let message = helper.apply(profile, kill_switch, keep_lan, split.clone())?;
+    let message = helper.apply(profile, kill_switch, keep_lan)?;
     println!("{}", eddie_rs::i18n::tr(&message));
     if keep_lan {
         println!(
@@ -674,7 +617,6 @@ fn command_connect_profile(
             tr!("Network Lock active: traffic outside the tunnel is blocked except loopback, endpoint and preserved LAN.")
         );
     }
-    print_split_notice(&split);
     Ok(())
 }
 

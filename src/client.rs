@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
-use crate::ipc::{self, Request, Response, SplitConfig};
+use crate::ipc::{self, Request, Response};
 use crate::profile::WireGuardProfile;
 use crate::{tr, trf};
 
@@ -32,13 +32,11 @@ impl Client {
         profile: WireGuardProfile,
         kill_switch: bool,
         keep_lan: bool,
-        split: SplitConfig,
     ) -> Result<String> {
         match self.send(Request::Apply {
-            profile: Box::new(profile),
+            profile,
             kill_switch,
             keep_lan,
-            split,
         })? {
             Response::Ok { message } => Ok(message),
             Response::Error { message, .. } => Err(Error::Helper(message)),

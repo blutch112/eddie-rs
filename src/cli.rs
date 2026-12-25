@@ -4,16 +4,8 @@
 use std::path::PathBuf;
 
 use clap::{value_parser, Arg, ArgAction, Command};
-use ipnet::IpNet;
 
 use crate::tr;
-
-/// Clap value parser for split-tunnel prefix lists (comma-separated CIDRs
-/// or plain IPs). Delegates to the shared parser so the CLI and the root
-/// helper enforce the same canonicalization and cap.
-fn parse_split_prefixes(value: &str) -> Result<Vec<IpNet>, String> {
-    crate::profile::parse_prefix_list(value).map_err(|error| error.to_string())
-}
 
 /// Builds the whole CLI. All user-facing strings are English source strings
 /// translated at runtime through the i18n catalog; using a single builder for
@@ -161,24 +153,6 @@ pub fn build_cli() -> Command {
                         .long("kill-switch")
                         .action(ArgAction::SetTrue)
                         .help(tr!("Enable the nftables Network Lock (block any traffic outside the tunnel)").into_owned()),
-                )
-                .arg(
-                    Arg::new("only")
-                        .long("only")
-                        .value_name("PREFIXES")
-                        .value_parser(clap::builder::ValueParser::new(parse_split_prefixes))
-                        .help(tr!("Split tunnel: route only these prefixes (comma-separated CIDRs or IPs) through the VPN; all other traffic including DNS stays on the direct connection").into_owned())
-                        .conflicts_with("except")
-                        .conflicts_with("kill-switch")
-                        .conflicts_with("keep-lan"),
-                )
-                .arg(
-                    Arg::new("except")
-                        .long("except")
-                        .value_name("PREFIXES")
-                        .value_parser(clap::builder::ValueParser::new(parse_split_prefixes))
-                        .help(tr!("Split tunnel: route everything through the VPN except these prefixes (comma-separated CIDRs or IPs), which stay on the direct connection").into_owned())
-                        .conflicts_with("only"),
                 ),
         )
         .subcommand(

@@ -11,10 +11,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::helper::system::{current_uid, CommandOutput, CommandRunner, MemoryFile, Program};
-use crate::ipc::SplitConfig;
-use crate::profile::{
-    WireGuardProfile, EXCLUDE_RULE_PRIORITY, MAX_SPLIT_PREFIXES, ROUTE_TABLE, RULE_PRIORITY,
-};
+use crate::profile::{WireGuardProfile, ROUTE_TABLE, RULE_PRIORITY};
 use crate::INTERFACE_NAME;
 use crate::{tr, trf};
 
@@ -56,121 +53,6 @@ struct LanRoute {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RuleState {
     ipv6: bool,
-    /// `None` for the diversion rule (lookup the dedicated route table),
-    /// `Some(prefix)` for a split-tunnel exclusion rule (`to <prefix>
-    /// lookup main`) so cleanup can reconstruct the exact delete command.
-    #[serde(default)]
-    exclude_prefix: Option<IpNet>,
-}
-
-/// Split-tunnel intent re-validated by the root helper. The client only
-/// states an intent; every prefix is canonicalized, deduplicated, capped
-/// and checked against mode invariants here, before any system change.
-#[derive(Clone, Debug)]
-enum ValidatedSplit {
-    Full,
-    Include(Vec<IpNet>),
-    Exclude(Vec<IpNet>),
-}
-
-impl ValidatedSplit {
-    fn new(split: &SplitConfig, kill_switch: bool, keep_lan: bool) -> Result<Self> {
-        match split {
-            SplitConfig::Full => Ok(Self::Full),
-            SplitConfig::Include { prefixes } => {
-                if kill_switch {
-                    return Err(Error::Helper(
-                        tr!("--only cannot be combined with --kill-switch: the Network Lock would block the direct traffic that split tunneling requires").into_owned(),
-                    ));
-                }
-                if keep_lan {
-                    return Err(Error::Helper(
-                        tr!("--only cannot be combined with --keep-lan: directly connected subnets are already outside the tunnel unless explicitly included").into_owned(),
-                    ));
-                }
-                let prefixes = normalize_split_prefixes(prefixes)?;
-                if prefixes.is_empty() {
-                    return Err(Error::Helper(
-                        tr!("the split-tunnel inclusion list is empty").into_owned(),
-                    ));
-                }
-                refuse_default_route(&prefixes)?;
-                Ok(Self::Include(prefixes))
-            }
-            SplitConfig::Exclude { prefixes } => {
-                let prefixes = normalize_split_prefixes(prefixes)?;
-                if prefixes.is_empty() {
-                    return Err(Error::Helper(
-                        tr!("the split-tunnel exclusion list is empty").into_owned(),
-                    ));
-                }
-                refuse_default_route(&prefixes)?;
-                Ok(Self::Exclude(prefixes))
-            }
-        }
-    }
-
-    /// The AllowedIPs actually configured on the interface and routed
-    /// through the tunnel.
-    fn effective_allowed_ips<'a>(&'a self, profile_allowed: &'a [IpNet]) -> &'a [IpNet] {
-        match self {
-            Self::Full | Self::Exclude(_) => profile_allowed,
-            Self::Include(prefixes) => prefixes,
-        }
-    }
-
-    fn exclude_prefixes(&self) -> &[IpNet] {
-        match self {
-            Self::Exclude(prefixes) => prefixes,
-            _ => &[],
-        }
-    }
-
-    /// In inclusion mode DNS is deliberately left on the direct connection:
-    /// capturing all queries into the tunnel would contradict the split.
-    fn configures_dns(&self) -> bool {
-        !matches!(self, Self::Include(_))
-    }
-}
-
-/// Canonicalizes (host bits truncated), deduplicates and caps a
-/// client-supplied prefix list. Only canonical `IpNet` values are ever
-/// rendered into routes, rules or nftables statements.
-fn normalize_split_prefixes(prefixes: &[IpNet]) -> Result<Vec<IpNet>> {
-    if prefixes.len() > MAX_SPLIT_PREFIXES {
-        return Err(Error::Helper(trf!(
-            "too many split-tunnel prefixes ({0} > {1})",
-            prefixes.len(),
-            MAX_SPLIT_PREFIXES
-        )));
-    }
-    let mut networks: Vec<IpNet> = Vec::new();
-    for prefix in prefixes {
-        let canonical = prefix.trunc();
-        if !networks.contains(&canonical) {
-            networks.push(canonical);
-        }
-    }
-    Ok(networks)
-}
-
-/// Excluding (or including) the default route would respectively bypass the
-/// tunnel entirely or silently disable the DNS protection of a full tunnel;
-/// both are refused with an explicit error.
-fn refuse_default_route(prefixes: &[IpNet]) -> Result<()> {
-    for prefix in prefixes {
-        let is_default = match prefix {
-            IpNet::V4(network) => network.prefix_len() == 0,
-            IpNet::V6(network) => network.prefix_len() == 0,
-        };
-        if is_default {
-            return Err(Error::Helper(trf!(
-                "refusing the default route {0} in a split-tunnel list: use a plain connect for a full tunnel",
-                prefix
-            )));
-        }
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -192,7 +74,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
     }
 
     pub fn apply(&self, profile: &WireGuardProfile, kill_switch: bool) -> Result<String> {
-        self.apply_with_options(profile, kill_switch, false, &SplitConfig::Full)
+        self.apply_with_options(profile, kill_switch, false)
     }
 
     pub fn apply_with_options(
@@ -200,10 +82,8 @@ impl<R: CommandRunner> WireGuardManager<R> {
         profile: &WireGuardProfile,
         kill_switch: bool,
         keep_lan: bool,
-        split: &SplitConfig,
     ) -> Result<String> {
         profile.validate()?;
-        let split = ValidatedSplit::new(split, kill_switch, keep_lan)?;
         if self.read_state()?.is_some() {
             return Err(Error::Helper(
                 tr!("a tunnel is already registered; disconnect is required before any new application")
@@ -215,7 +95,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
         let mut state = ActiveState::default();
         self.write_state(Some(&state))?;
         let result = self
-            .apply_inner(profile, kill_switch, keep_lan, &split, &mut state)
+            .apply_inner(profile, kill_switch, keep_lan, &mut state)
             .and_then(|_| {
                 state.degraded = false;
                 self.write_state(Some(&state))
@@ -346,7 +226,6 @@ impl<R: CommandRunner> WireGuardManager<R> {
         profile: &WireGuardProfile,
         kill_switch: bool,
         keep_lan: bool,
-        split: &ValidatedSplit,
         state: &mut ActiveState,
     ) -> Result<()> {
         // Discovered by the root helper before any firewall or route change.
@@ -358,7 +237,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
         if kill_switch {
             state.firewall = true;
             self.write_state(Some(state))?;
-            self.configure_firewall(profile, &lan_routes, split.exclude_prefixes())?;
+            self.configure_firewall(profile, &lan_routes)?;
         }
 
         state.interface_created = true;
@@ -394,8 +273,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
             )?;
         }
 
-        let allowed_ips = split.effective_allowed_ips(&profile.peer.allowed_ips);
-        let config = Zeroizing::new(profile.to_wg_config_for(allowed_ips));
+        let config = Zeroizing::new(profile.to_wg_config());
         let memory = MemoryFile::new(config.as_bytes())?;
         self.run_checked(
             Program::Wg,
@@ -407,41 +285,34 @@ impl<R: CommandRunner> WireGuardManager<R> {
             Program::Ip,
             &strings(&["link", "set", "dev", INTERFACE_NAME, "up"]),
         )?;
-        self.configure_routes(allowed_ips, &lan_routes, state)?;
+        self.configure_routes(profile, &lan_routes, state)?;
         if keep_lan {
             self.configure_lan_routes(&lan_routes, state)?;
         }
-        // Exclusion rules are installed after the tunnel routes so that,
-        // at every intermediate step, traffic fails closed towards the
-        // tunnel rather than leaking to the direct connection.
-        self.configure_exclude_rules(split.exclude_prefixes(), state)?;
-        if split.configures_dns() {
-            self.configure_dns(profile, state)?;
-        }
+        self.configure_dns(profile, state)?;
         Ok(())
     }
 
     fn configure_routes(
         &self,
-        allowed_ips: &[IpNet],
+        profile: &WireGuardProfile,
         lan_routes: &[LanRoute],
         state: &mut ActiveState,
     ) -> Result<()> {
         for ipv6 in [false, true] {
-            let needed = allowed_ips
+            let needed = profile
+                .peer
+                .allowed_ips
                 .iter()
                 .any(|network| network.addr().is_ipv6() == ipv6);
             if needed {
-                state.rules.push(RuleState {
-                    ipv6,
-                    exclude_prefix: None,
-                });
+                state.rules.push(RuleState { ipv6 });
                 self.write_state(Some(state))?;
                 self.run_checked(Program::Ip, &policy_rule_args(ipv6, "add"))?;
             }
         }
 
-        for network in allowed_ips {
+        for network in &profile.peer.allowed_ips {
             // keep-lan wins on an exact prefix match: adding both routes for
             // the same prefix in the dedicated table would conflict, and the
             // directly-connected subnet must stay outside the tunnel.
@@ -454,22 +325,6 @@ impl<R: CommandRunner> WireGuardManager<R> {
             });
             self.write_state(Some(state))?;
             self.run_checked(Program::Ip, &route_args(network, INTERFACE_NAME, "add"))?;
-        }
-        Ok(())
-    }
-
-    /// Split-tunnel exclusion: a policy rule consulted before the diversion
-    /// rule sends the excluded prefixes to the main table (direct
-    /// connection). Prefixes are canonical `IpNet` values re-validated by
-    /// the root helper; no device name or gateway is ever client-supplied.
-    fn configure_exclude_rules(&self, prefixes: &[IpNet], state: &mut ActiveState) -> Result<()> {
-        for prefix in prefixes {
-            state.rules.push(RuleState {
-                ipv6: prefix.addr().is_ipv6(),
-                exclude_prefix: Some(*prefix),
-            });
-            self.write_state(Some(state))?;
-            self.run_checked(Program::Ip, &exclude_rule_args(prefix, "add"))?;
         }
         Ok(())
     }
@@ -544,7 +399,6 @@ impl<R: CommandRunner> WireGuardManager<R> {
         &self,
         profile: &WireGuardProfile,
         lan_routes: &[LanRoute],
-        exclude_prefixes: &[IpNet],
     ) -> Result<()> {
         let family = if profile.peer.endpoint.is_ipv4() {
             "ip"
@@ -553,9 +407,6 @@ impl<R: CommandRunner> WireGuardManager<R> {
         };
         // With keep-lan, directly-connected subnets discovered by the root
         // helper are also allowed outside the tunnel; nothing else is.
-        // Split-tunnel exclusions are treated the same way: the user
-        // explicitly asked for these prefixes to stay on the direct
-        // connection, so the Network Lock must not block them.
         let mut lan_rules = String::new();
         for route in lan_routes {
             let family = if route.network.addr().is_ipv6() {
@@ -566,12 +417,6 @@ impl<R: CommandRunner> WireGuardManager<R> {
             lan_rules.push_str(&format!(
                 "  oifname != \"{INTERFACE_NAME}\" {family} daddr {} accept\n",
                 route.network
-            ));
-        }
-        for prefix in exclude_prefixes {
-            let family = if prefix.addr().is_ipv6() { "ip6" } else { "ip" };
-            lan_rules.push_str(&format!(
-                "  oifname != \"{INTERFACE_NAME}\" {family} daddr {prefix} accept\n"
             ));
         }
         let ruleset = format!(
@@ -592,14 +437,6 @@ impl<R: CommandRunner> WireGuardManager<R> {
         for args in [
             strings(&["rule", "show", "pref", &RULE_PRIORITY.to_string()]),
             strings(&["-6", "rule", "show", "pref", &RULE_PRIORITY.to_string()]),
-            strings(&["rule", "show", "pref", &EXCLUDE_RULE_PRIORITY.to_string()]),
-            strings(&[
-                "-6",
-                "rule",
-                "show",
-                "pref",
-                &EXCLUDE_RULE_PRIORITY.to_string(),
-            ]),
             strings(&["route", "show", "table", &ROUTE_TABLE.to_string()]),
             strings(&["-6", "route", "show", "table", &ROUTE_TABLE.to_string()]),
         ] {
@@ -643,11 +480,11 @@ impl<R: CommandRunner> WireGuardManager<R> {
             );
         }
         for rule in state.rules.iter().rev() {
-            let args = match &rule.exclude_prefix {
-                Some(prefix) => exclude_rule_args(prefix, "del"),
-                None => policy_rule_args(rule.ipv6, "del"),
-            };
-            self.cleanup_command(Program::Ip, args, &mut first_error);
+            self.cleanup_command(
+                Program::Ip,
+                policy_rule_args(rule.ipv6, "del"),
+                &mut first_error,
+            );
         }
 
         // As long as a critical step has failed, we keep the link and the Network Lock:
@@ -843,26 +680,6 @@ fn policy_rule_args(ipv6: bool, operation: &str) -> Vec<String> {
         "0xca6c",
         "lookup",
         &ROUTE_TABLE.to_string(),
-    ]));
-    args
-}
-
-/// Split-tunnel exclusion rule: traffic to the prefix is resolved in the
-/// main table (direct connection) before the diversion rule is consulted.
-fn exclude_rule_args(prefix: &IpNet, operation: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    if prefix.addr().is_ipv6() {
-        args.push("-6".into());
-    }
-    args.extend(strings(&[
-        "rule",
-        operation,
-        "pref",
-        &EXCLUDE_RULE_PRIORITY.to_string(),
-        "to",
-        &prefix.to_string(),
-        "lookup",
-        "main",
     ]));
     args
 }
@@ -1292,12 +1109,7 @@ mod tests {
         *manager.runner.lan_output.lock().expect("lan") = b"192.168.122.0/24 dev enp1s0 proto dhcp scope link src 192.168.122.6 metric 100\nfe80::/64 dev enp1s0 proto kernel metric 256 scope link\n".to_vec();
 
         manager
-            .apply_with_options(
-                &valid_profile("0.0.0.0/0, ::/0"),
-                false,
-                true,
-                &SplitConfig::Full,
-            )
+            .apply_with_options(&valid_profile("0.0.0.0/0, ::/0"), false, true)
             .expect("apply keep-lan");
         let calls = manager.runner.calls();
         assert!(calls.iter().any(|call| call.program == Program::Ip
@@ -1343,7 +1155,7 @@ mod tests {
         *manager.runner.lan_output.lock().expect("lan") =
             b"192.168.122.0/24 dev enp1s0 proto dhcp scope link src 192.168.122.6\n".to_vec();
         manager
-            .apply_with_options(&valid_profile("0.0.0.0/0"), true, true, &SplitConfig::Full)
+            .apply_with_options(&valid_profile("0.0.0.0/0"), true, true)
             .expect("apply keep-lan + kill-switch");
         let calls = manager.runner.calls();
         let firewall = calls
@@ -1362,12 +1174,7 @@ mod tests {
         *manager.runner.lan_output.lock().expect("lan") =
             b"198.51.100.0/24 dev lo proto kernel scope link src 198.51.100.1\n".to_vec();
         manager
-            .apply_with_options(
-                &valid_profile("0.0.0.0/0, 198.51.100.0/24"),
-                false,
-                true,
-                &SplitConfig::Full,
-            )
+            .apply_with_options(&valid_profile("0.0.0.0/0, 198.51.100.0/24"), false, true)
             .expect("apply keep-lan with identical prefix");
         let calls = manager.runner.calls();
         // No tunnel route for the exact LAN prefix, only the LAN route.
@@ -1423,253 +1230,5 @@ mod tests {
             .calls()
             .iter()
             .any(|call| call.args.contains(&"main".into())));
-    }
-
-    fn route_adds(calls: &[Call]) -> Vec<&Call> {
-        calls
-            .iter()
-            .filter(|call| {
-                call.program == Program::Ip
-                    && call.args.contains(&"route".into())
-                    && call.args.contains(&"add".into())
-            })
-            .collect()
-    }
-
-    fn rule_adds(calls: &[Call]) -> Vec<&Call> {
-        calls
-            .iter()
-            .filter(|call| {
-                call.program == Program::Ip
-                    && call.args.contains(&"rule".into())
-                    && call.args.contains(&"add".into())
-            })
-            .collect()
-    }
-
-    #[test]
-    fn include_mode_routes_only_listed_prefixes_and_skips_dns() {
-        let (_directory, manager) = manager(FakeRunner::default());
-        let split = SplitConfig::Include {
-            prefixes: vec![
-                "203.0.113.0/24".parse().expect("prefix"),
-                "2001:db8::/32".parse().expect("prefix"),
-            ],
-        };
-        manager
-            .apply_with_options(&valid_profile("0.0.0.0/0, ::/0"), false, false, &split)
-            .expect("apply include");
-        let calls = manager.runner.calls();
-
-        // Only the included prefixes are routed into the tunnel table.
-        let routes = route_adds(&calls);
-        assert_eq!(routes.len(), 2);
-        assert!(routes.iter().all(|call| {
-            call.args.contains(&INTERFACE_NAME.to_string())
-                && call.args.contains(&ROUTE_TABLE.to_string())
-        }));
-        assert!(routes
-            .iter()
-            .any(|call| call.args.contains(&"203.0.113.0/24".into())));
-        assert!(routes
-            .iter()
-            .any(|call| call.args.contains(&"2001:db8::/32".into())));
-        assert!(!routes
-            .iter()
-            .any(|call| call.args.contains(&"0.0.0.0/0".into())));
-
-        // One diversion rule per represented family, no exclusion rule.
-        assert_eq!(rule_adds(&calls).len(), 2);
-        assert!(!rule_adds(&calls)
-            .iter()
-            .any(|call| call.args.contains(&EXCLUDE_RULE_PRIORITY.to_string())));
-
-        // DNS is deliberately left on the direct connection.
-        assert!(!calls.iter().any(|call| call.program == Program::Resolvectl));
-    }
-
-    #[test]
-    fn include_mode_ipv4_only_adds_no_ipv6_diversion() {
-        let (_directory, manager) = manager(FakeRunner::default());
-        let split = SplitConfig::Include {
-            prefixes: vec!["203.0.113.0/24".parse().expect("prefix")],
-        };
-        manager
-            .apply_with_options(&valid_profile("0.0.0.0/0, ::/0"), false, false, &split)
-            .expect("apply include v4");
-        let calls = manager.runner.calls();
-        let rules = rule_adds(&calls);
-        assert_eq!(rules.len(), 1);
-        assert!(!rules[0].args.contains(&"-6".into()));
-    }
-
-    #[test]
-    fn include_mode_refuses_kill_switch_and_keep_lan_before_any_system_call() {
-        let (_directory, manager) = manager(FakeRunner::default());
-        let split = SplitConfig::Include {
-            prefixes: vec!["203.0.113.0/24".parse().expect("prefix")],
-        };
-        assert!(manager
-            .apply_with_options(&valid_profile("0.0.0.0/0"), true, false, &split)
-            .is_err());
-        assert!(manager
-            .apply_with_options(&valid_profile("0.0.0.0/0"), false, true, &split)
-            .is_err());
-        // The refusal happens before preflight: no system command at all.
-        assert!(manager.runner.calls().is_empty());
-    }
-
-    #[test]
-    fn split_refuses_default_routes_empty_lists_and_excess_prefixes() {
-        let (_directory, manager) = manager(FakeRunner::default());
-        let profile = valid_profile("0.0.0.0/0, ::/0");
-        let default_v4 = SplitConfig::Include {
-            prefixes: vec!["0.0.0.0/0".parse().expect("prefix")],
-        };
-        assert!(manager
-            .apply_with_options(&profile, false, false, &default_v4)
-            .is_err());
-        let default_v6 = SplitConfig::Exclude {
-            prefixes: vec!["::/0".parse().expect("prefix")],
-        };
-        assert!(manager
-            .apply_with_options(&profile, false, false, &default_v6)
-            .is_err());
-        let empty = SplitConfig::Exclude { prefixes: vec![] };
-        assert!(manager
-            .apply_with_options(&profile, false, false, &empty)
-            .is_err());
-        let too_many = SplitConfig::Include {
-            prefixes: (0..MAX_SPLIT_PREFIXES + 1)
-                .map(|index| format!("10.{index}.0.0/16").parse().expect("prefix"))
-                .collect(),
-        };
-        assert!(manager
-            .apply_with_options(&profile, false, false, &too_many)
-            .is_err());
-        assert!(manager.runner.calls().is_empty());
-    }
-
-    #[test]
-    fn split_prefixes_are_canonicalized_and_deduplicated_helper_side() {
-        let (_directory, manager) = manager(FakeRunner::default());
-        // Host bits set + duplicate of the same canonical network.
-        let split = SplitConfig::Include {
-            prefixes: vec![
-                "10.0.0.1/24".parse().expect("prefix"),
-                "10.0.0.0/24".parse().expect("prefix"),
-            ],
-        };
-        manager
-            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &split)
-            .expect("apply canonicalized");
-        let calls = manager.runner.calls();
-        let routes = route_adds(&calls);
-        assert_eq!(routes.len(), 1);
-        assert!(routes[0].args.contains(&"10.0.0.0/24".into()));
-        assert!(!routes[0].args.contains(&"10.0.0.1/24".into()));
-    }
-
-    #[test]
-    fn exclude_mode_adds_main_lookup_rules_and_cleans_them_up() {
-        let (directory, manager) = manager(FakeRunner::default());
-        let split = SplitConfig::Exclude {
-            prefixes: vec![
-                "198.51.100.0/24".parse().expect("prefix"),
-                "2001:db8::/32".parse().expect("prefix"),
-            ],
-        };
-        manager
-            .apply_with_options(&valid_profile("0.0.0.0/0, ::/0"), false, false, &split)
-            .expect("apply exclude");
-        let calls = manager.runner.calls();
-
-        // Exclusion rules at the dedicated priority, resolved in main.
-        assert!(calls.iter().any(|call| {
-            call.args
-                == strings(&[
-                    "rule",
-                    "add",
-                    "pref",
-                    &EXCLUDE_RULE_PRIORITY.to_string(),
-                    "to",
-                    "198.51.100.0/24",
-                    "lookup",
-                    "main",
-                ])
-        }));
-        assert!(calls.iter().any(|call| {
-            call.args
-                == strings(&[
-                    "-6",
-                    "rule",
-                    "add",
-                    "pref",
-                    &EXCLUDE_RULE_PRIORITY.to_string(),
-                    "to",
-                    "2001:db8::/32",
-                    "lookup",
-                    "main",
-                ])
-        }));
-        // The full-tunnel routes and the tunnel DNS are unchanged.
-        assert!(route_adds(&calls)
-            .iter()
-            .any(|call| call.args.contains(&"0.0.0.0/0".into())));
-        assert!(calls.iter().any(|call| call.program == Program::Resolvectl));
-
-        // The state records the exclusion rules for a faithful cleanup.
-        let state = std::fs::read_to_string(directory.path().join("state.json")).expect("state");
-        assert!(state.contains("198.51.100.0/24"));
-
-        manager.remove().expect("remove");
-        let calls = manager.runner.calls();
-        assert!(calls.iter().any(|call| {
-            call.args
-                == strings(&[
-                    "rule",
-                    "del",
-                    "pref",
-                    &EXCLUDE_RULE_PRIORITY.to_string(),
-                    "to",
-                    "198.51.100.0/24",
-                    "lookup",
-                    "main",
-                ])
-        }));
-        assert!(calls.iter().any(|call| {
-            call.args
-                == strings(&[
-                    "-6",
-                    "rule",
-                    "del",
-                    "pref",
-                    &EXCLUDE_RULE_PRIORITY.to_string(),
-                    "to",
-                    "2001:db8::/32",
-                    "lookup",
-                    "main",
-                ])
-        }));
-    }
-
-    #[test]
-    fn exclude_mode_with_kill_switch_allows_excluded_prefixes_in_nft() {
-        let (_directory, manager) = manager(FakeRunner::default());
-        let split = SplitConfig::Exclude {
-            prefixes: vec!["198.51.100.0/24".parse().expect("prefix")],
-        };
-        manager
-            .apply_with_options(&valid_profile("0.0.0.0/0"), true, false, &split)
-            .expect("apply exclude + kill-switch");
-        let calls = manager.runner.calls();
-        let firewall = calls
-            .iter()
-            .find(|call| call.program == Program::Nft && call.args == strings(&["-f", "-"]))
-            .expect("nft transaction");
-        let input = String::from_utf8(firewall.input.clone().expect("input")).expect("UTF-8");
-        assert!(input.contains("policy drop"));
-        assert!(input.contains("ip daddr 198.51.100.0/24 accept"));
-        assert!(input.contains("udp dport 51820 accept"));
     }
 }

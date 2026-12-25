@@ -66,8 +66,6 @@ complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand servers" -s h -l help 
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -s p -l profile -d 'Local WireGuard .conf profile instead of an AirVPN server' -r -F
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -l key -d 'AirVPN key name (default: configured key or single key)' -r
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -l port -d 'WireGuard UDP port (default: first mode of the manifest)' -r
-complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -l only -d 'Split tunnel: route only these prefixes (comma-separated CIDRs or IPs) through the VPN; all other traffic including DNS stays on the direct connection' -r
-complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -l except -d 'Split tunnel: route everything through the VPN except these prefixes (comma-separated CIDRs or IPs), which stay on the direct connection' -r
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -l socket -d 'Unix socket of the root helper' -r -F
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -l config -d 'AirVPN configuration file (default: ~/.config/eddie-rs/airvpn.toml)' -r -F
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -l log-file -d 'Write debug logs to this file (mode 0600)' -r -F

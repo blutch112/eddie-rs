@@ -259,29 +259,4 @@ pub static CATALOG: &[(&str, &str)] = &[
         "Helper root minimal pour eddie-rs",
     ),
     ("Helper error: {0}", "Erreur du helper : {0}"),
-    // Split tunneling (src/helper/wireguard.rs, src/profile.rs).
-    (
-        "--only cannot be combined with --kill-switch: the Network Lock would block the direct traffic that split tunneling requires",
-        "--only ne peut pas être combiné avec --kill-switch : le Network Lock bloquerait le trafic direct requis par le tunnel divisé",
-    ),
-    (
-        "--only cannot be combined with --keep-lan: directly connected subnets are already outside the tunnel unless explicitly included",
-        "--only ne peut pas être combiné avec --keep-lan : les sous-réseaux connectés sont déjà hors tunnel sauf inclusion explicite",
-    ),
-    (
-        "the split-tunnel inclusion list is empty",
-        "la liste d'inclusion du tunnel divisé est vide",
-    ),
-    (
-        "the split-tunnel exclusion list is empty",
-        "la liste d'exclusion du tunnel divisé est vide",
-    ),
-    (
-        "too many split-tunnel prefixes ({0} > {1})",
-        "trop de préfixes de tunnel divisé ({0} > {1})",
-    ),
-    (
-        "refusing the default route {0} in a split-tunnel list: use a plain connect for a full tunnel",
-        "refus de la route par défaut {0} dans une liste de tunnel divisé : utilisez un connect simple pour un tunnel complet",
-    ),
 ];
