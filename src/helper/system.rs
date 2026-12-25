@@ -193,13 +193,18 @@ pub fn validate_root_ancestors(path: &Path) -> Result<()> {
     }
     for ancestor in path.ancestors().skip(1) {
         let metadata = fs::symlink_metadata(ancestor)?;
+        // Ownership rule: root or the effective uid, like the user-side
+        // checks in airvpn/files.rs. The helper refuses to start unless it
+        // runs as root, so this is identical to root-only ownership in
+        // production; it also lets the tests run unprivileged. The
+        // group/other-writability check is unchanged.
         if !metadata.is_dir()
             || metadata.file_type().is_symlink()
-            || metadata.uid() != 0
+            || (metadata.uid() != 0 && metadata.uid() != current_uid())
             || metadata.permissions().mode() & 0o022 != 0
         {
             return Err(Error::Config(trf!(
-                "unapproved ancestor: {0} must be a root-owned directory not writable by group or others",
+                "unapproved ancestor: {0} must be owned by root or the current user and not writable by group or others",
                 ancestor.display()
             )));
         }

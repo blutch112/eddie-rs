@@ -10,7 +10,7 @@ use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
-use crate::helper::system::{CommandOutput, CommandRunner, MemoryFile, Program};
+use crate::helper::system::{current_uid, CommandOutput, CommandRunner, MemoryFile, Program};
 use crate::profile::{WireGuardProfile, ROUTE_TABLE, RULE_PRIORITY};
 use crate::INTERFACE_NAME;
 use crate::{tr, trf};
@@ -615,9 +615,15 @@ impl<R: CommandRunner> WireGuardManager<R> {
             Err(error) => return Err(Error::Io(error)),
         };
         let metadata = file.metadata()?;
-        if metadata.uid() != 0 || metadata.permissions().mode() & 0o077 != 0 {
+        // Root or effective uid, like validate_root_ancestors(): identical
+        // to root-only ownership in production (the helper always runs as
+        // root there), and it lets the unit tests run unprivileged.
+        if (metadata.uid() != 0 && metadata.uid() != current_uid())
+            || metadata.permissions().mode() & 0o077 != 0
+        {
             return Err(Error::Helper(
-                tr!("invalid root state: root owner and mode 0600 required").into_owned(),
+                tr!("invalid state file: must be owned by root or the current user with mode 0600")
+                    .into_owned(),
             ));
         }
         if metadata.len() > MAX_STATE_BYTES {

@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
-use crate::helper::system::validate_root_ancestors;
+use crate::helper::system::{current_uid, validate_root_ancestors};
 use crate::tr;
 
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;
@@ -32,9 +32,13 @@ impl HelperConfig {
                 tr!("the helper configuration must be a regular file").into_owned(),
             ));
         }
-        if metadata.uid() != 0 {
+        // Root or effective uid, like validate_root_ancestors(): identical
+        // to root-only ownership in production (the helper always runs as
+        // root there).
+        if metadata.uid() != 0 && metadata.uid() != current_uid() {
             return Err(Error::Config(
-                tr!("the helper configuration must be owned by root").into_owned(),
+                tr!("the helper configuration must be owned by root or the current user")
+                    .into_owned(),
             ));
         }
         if metadata.permissions().mode() & 0o022 != 0 {

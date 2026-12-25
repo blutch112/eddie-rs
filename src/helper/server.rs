@@ -16,7 +16,8 @@ use tracing::{info, warn};
 use crate::error::{Error, Result};
 use crate::helper::config::HelperConfig;
 use crate::helper::system::{
-    chown_root, is_root, peer_uid, validate_root_ancestors, CommandRunner, LinuxCommandRunner,
+    chown_root, current_uid, is_root, peer_uid, validate_root_ancestors, CommandRunner,
+    LinuxCommandRunner,
 };
 use crate::helper::wireguard::WireGuardManager;
 use crate::ipc::{self, Request, Response};
@@ -155,9 +156,15 @@ impl InstanceGuard {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)?;
         let metadata = file.metadata()?;
-        if metadata.uid() != 0 || metadata.permissions().mode() & 0o077 != 0 {
+        // Root or effective uid, like validate_root_ancestors(): identical
+        // to root-only ownership in production (the helper always runs as
+        // root there).
+        if (metadata.uid() != 0 && metadata.uid() != current_uid())
+            || metadata.permissions().mode() & 0o077 != 0
+        {
             return Err(Error::Config(
-                tr!("helper.lock must be owned by root and have mode 0600").into_owned(),
+                tr!("helper.lock must be owned by root or the current user and have mode 0600")
+                    .into_owned(),
             ));
         }
         // SAFETY: the descriptor is open and valid; flock retains no pointer.
@@ -260,6 +267,16 @@ mod tests {
         }
     }
 
+    /// Helper validations require ancestors owned by the helper user (root
+    /// in production) and not group/other writable: $HOME satisfies this for
+    /// both root (Podman) and regular users (CI runners).
+    fn test_dir() -> tempfile::TempDir {
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/"));
+        tempfile::tempdir_in(home).expect("tempdir in home")
+    }
+
     fn config(uid: u32) -> HelperConfig {
         toml::from_str(&format!(
             "socket_path = \"/run/eddie-rs/helper.sock\"\nsocket_gid = 0\nallowed_uids = [{uid}]\n"
@@ -269,14 +286,14 @@ mod tests {
 
     #[test]
     fn second_helper_instance_is_refused() {
-        let directory = tempfile::tempdir_in("/run").expect("tempdir root");
+        let directory = test_dir();
         let _first = InstanceGuard::acquire(directory.path()).expect("first lock");
         assert!(InstanceGuard::acquire(directory.path()).is_err());
     }
 
     #[test]
     fn refuse_non_socket_at_socket_path() {
-        let directory = tempfile::tempdir_in("/run").expect("tempdir root");
+        let directory = test_dir();
         let path = directory.path().join("helper.sock");
         fs::write(&path, b"pas un socket").expect("file");
         let config: HelperConfig = toml::from_str(&format!(

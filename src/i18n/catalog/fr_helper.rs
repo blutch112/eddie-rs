@@ -26,8 +26,8 @@ pub static CATALOG: &[(&str, &str)] = &[
         "la configuration du helper doit être un fichier régulier",
     ),
     (
-        "the helper configuration must be owned by root",
-        "la configuration du helper doit appartenir à root",
+        "the helper configuration must be owned by root or the current user",
+        "la configuration du helper doit appartenir à root ou à l'utilisateur courant",
     ),
     (
         "the helper configuration must not be writable by group or others",
@@ -51,8 +51,8 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("UID not authorized", "UID non autorisé"),
     ("invalid request JSON", "JSON de requête invalide"),
     (
-        "helper.lock must be owned by root and have mode 0600",
-        "helper.lock doit appartenir à root et être en 0600",
+        "helper.lock must be owned by root or the current user and have mode 0600",
+        "helper.lock doit appartenir à root ou à l'utilisateur courant et être en 0600",
     ),
     ("cannot lock {0}: {1}", "impossible de verrouiller {0} : {1}"),
     (
@@ -84,8 +84,8 @@ pub static CATALOG: &[(&str, &str)] = &[
     ),
     ("an absolute path is required", "un chemin absolu est requis"),
     (
-        "unapproved ancestor: {0} must be a root-owned directory not writable by group or others",
-        "ancêtre non approuvé : {0} doit être un répertoire root non inscriptible par le groupe ou les autres",
+        "unapproved ancestor: {0} must be owned by root or the current user and not writable by group or others",
+        "ancêtre non approuvé : {0} doit appartenir à root ou à l'utilisateur courant et ne pas être inscriptible par le groupe ou les autres",
     ),
     ("SO_PEERCRED failed: {0}", "SO_PEERCRED impossible : {0}"),
     (
@@ -152,8 +152,8 @@ pub static CATALOG: &[(&str, &str)] = &[
         "refus de supprimer une interface qui n’est plus un device WireGuard",
     ),
     (
-        "invalid root state: root owner and mode 0600 required",
-        "état root invalide : propriétaire root et mode 0600 requis",
+        "invalid state file: must be owned by root or the current user with mode 0600",
+        "fichier d'état invalide : doit appartenir à root ou à l'utilisateur courant avec le mode 0600",
     ),
     ("root state too large", "état root trop volumineux"),
     ("state parent directory missing", "répertoire parent de l’état absent"),

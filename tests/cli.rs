@@ -99,7 +99,12 @@ fn status_fails_cleanly_without_helper() {
 
 #[test]
 fn helper_rejects_insecure_configuration() {
-    let directory = tempfile::tempdir_in("/run").expect("tempdir root");
+    // The helper validates config ancestors (owned by the helper user, not
+    // group/other writable): $HOME works for root (Podman) and CI users.
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let directory = tempfile::tempdir_in(home).expect("tempdir in home");
     let path = directory.path().join("helper.toml");
     fs::write(
         &path,
