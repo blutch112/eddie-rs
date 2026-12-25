@@ -1,0 +1,31 @@
+[Unit]
+Description=Helper privilégié minimal pour eddie-rs
+After=network-pre.target systemd-resolved.service
+Before=network.target
+Wants=systemd-resolved.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/eddie-rs-helper --config /etc/eddie-rs/helper.toml
+RuntimeDirectory=eddie-rs
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/run/eddie-rs
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN
+
+[Install]
+WantedBy=multi-user.target

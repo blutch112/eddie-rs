@@ -1,0 +1,49 @@
+[package]
+name = "eddie-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93"
+license = "GPL-3.0-or-later"
+description = "Client VPN Linux en Rust, réécriture défensive inspirée d'Eddie"
+publish = false
+
+[lib]
+name = "eddie_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eddie-rs"
+path = "src/main.rs"
+
+[[bin]]
+name = "eddie-rs-helper"
+path = "src/bin/eddie-rs-helper.rs"
+
+[dependencies]
+aes = "0.8"
+base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
+clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.5"
+comfy-table = "7"
+ipnet = { version = "2.10", features = ["serde"] }
+libc = "0.2"
+rand = "0.8"
+roxmltree = "0.20"
+rpassword = "7"
+rsa = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+tempfile = "3"
+thiserror = "2"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+zeroize = "1"
+wait-timeout = "0.2"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"

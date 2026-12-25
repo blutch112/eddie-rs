@@ -1,0 +1,156 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::error::{Error, Result};
+use crate::profile::WireGuardProfile;
+use crate::MAX_IPC_MESSAGE_BYTES;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Apply {
+        profile: WireGuardProfile,
+        kill_switch: bool,
+        #[serde(default)]
+        keep_lan: bool,
+    },
+    Remove,
+    Status,
+}
+
+impl Request {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Apply { .. } => "apply",
+            Self::Remove => "remove",
+            Self::Status => "status",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Response {
+    Ok {
+        message: String,
+    },
+    Status {
+        interface_present: bool,
+        handshake_recent: bool,
+        degraded: bool,
+        detail: Option<String>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+impl Response {
+    pub fn error(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Error {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+pub fn send_request(stream: &mut UnixStream, request: &Request) -> Result<Response> {
+    let payload = Zeroizing::new(serde_json::to_vec(request)?);
+    write_message(stream, &payload)?;
+    let response = read_message(stream)?;
+    Ok(serde_json::from_slice(&response)?)
+}
+
+pub fn read_message(stream: &UnixStream) -> Result<Zeroizing<Vec<u8>>> {
+    let clone = stream.try_clone()?;
+    let limited = clone.take(MAX_IPC_MESSAGE_BYTES as u64 + 1);
+    let mut reader = BufReader::new(limited);
+    let mut bytes = Vec::new();
+    reader.read_until(b'\n', &mut bytes)?;
+    if bytes.len() > MAX_IPC_MESSAGE_BYTES {
+        return Err(Error::Ipc("message trop volumineux".into()));
+    }
+    if !bytes.ends_with(b"\n") {
+        return Err(Error::Ipc("message incomplet ou sans saut de ligne".into()));
+    }
+    bytes.pop();
+    if bytes.is_empty() {
+        return Err(Error::Ipc("message vide".into()));
+    }
+    Ok(Zeroizing::new(bytes))
+}
+
+pub fn write_message(stream: &mut UnixStream, payload: &[u8]) -> Result<()> {
+    if payload.is_empty() || payload.len() > MAX_IPC_MESSAGE_BYTES {
+        return Err(Error::Ipc("taille de message invalide".into()));
+    }
+    if payload.contains(&b'\n') {
+        return Err(Error::Ipc("saut de ligne interne interdit".into()));
+    }
+    stream.write_all(payload)?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    Ok(())
+}
+
+pub fn response_line(response: &Response) -> Result<Zeroizing<Vec<u8>>> {
+    let mut payload = Zeroizing::new(serde_json::to_vec(response)?);
+    if payload.contains(&b'\n') {
+        payload.zeroize();
+        return Err(Error::Ipc("réponse invalide".into()));
+    }
+    Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn status_round_trip() {
+        let (mut client, mut server) = UnixStream::pair().expect("paire Unix");
+        let handle = thread::spawn(move || {
+            let request = read_message(&server).expect("requête");
+            let request: Request = serde_json::from_slice(&request).expect("JSON requête");
+            assert!(matches!(request, Request::Status));
+            let response = Zeroizing::new(
+                serde_json::to_vec(&Response::Status {
+                    interface_present: true,
+                    handshake_recent: false,
+                    degraded: false,
+                    detail: None,
+                })
+                .expect("JSON réponse"),
+            );
+            write_message(&mut server, &response).expect("écriture");
+        });
+
+        let response = send_request(&mut client, &Request::Status).expect("réponse");
+        assert!(matches!(
+            response,
+            Response::Status {
+                interface_present: true,
+                handshake_recent: false,
+                ..
+            }
+        ));
+        handle.join().expect("thread");
+    }
+
+    #[test]
+    fn reject_oversized_message() {
+        let (client, mut server) = UnixStream::pair().expect("paire Unix");
+        let handle = thread::spawn(move || {
+            let payload = vec![b'a'; MAX_IPC_MESSAGE_BYTES + 1];
+            server.write_all(&payload).expect("écriture");
+            server.write_all(b"\n").expect("newline");
+        });
+        assert!(read_message(&client).is_err());
+        handle.join().expect("thread");
+    }
+}

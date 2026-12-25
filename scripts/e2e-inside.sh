@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SOCKET=/run/eddie-rs/helper.sock
+HELPER_PID=""
+RESOLVED_PID=""
+DBUS_PID=""
+
+cleanup() {
+    set +e
+    if [[ -S "${SOCKET}" ]]; then
+        ./target/debug/eddie-rs --socket "${SOCKET}" disconnect >/dev/null 2>&1
+    fi
+    if [[ -n "${HELPER_PID}" ]]; then kill "${HELPER_PID}" 2>/dev/null; fi
+    if [[ -n "${RESOLVED_PID}" ]]; then kill "${RESOLVED_PID}" 2>/dev/null; fi
+    if [[ -n "${DBUS_PID}" ]]; then kill "${DBUS_PID}" 2>/dev/null; fi
+    rm -f /tmp/eddie-rs-e2e.conf
+    ip route del 198.51.100.0/24 dev lo >/dev/null 2>&1
+}
+trap cleanup EXIT
+
+fail_with_logs() {
+    echo "Échec E2E ; diagnostic réseau non sensible :" >&2
+    ./target/debug/eddie-rs --socket "${SOCKET}" status >&2 || true
+    ip rule show pref 32764 >&2 || true
+    ip route show 198.51.100.0/24 >&2 || true
+    ip route show table 51820 198.51.100.0/24 >&2 || true
+    resolvectl dns eddie-rs0 >&2 || true
+    nft list table inet eddie_rs >&2 || true
+    echo "Journal du helper :" >&2
+    tail -80 /tmp/eddie-rs-helper.log >&2 || true
+    exit 1
+}
+
+mkdir -p /run/dbus /run/eddie-rs /etc/eddie-rs
+DBUS_PID="$(dbus-daemon --system --fork --print-pid)"
+
+RESOLVED_BIN=""
+for candidate in /usr/lib/systemd/systemd-resolved /lib/systemd/systemd-resolved; do
+    if [[ -x "${candidate}" ]]; then RESOLVED_BIN="${candidate}"; break; fi
+done
+if [[ -z "${RESOLVED_BIN}" ]]; then
+    echo "systemd-resolved introuvable" >&2
+    exit 1
+fi
+"${RESOLVED_BIN}" >/tmp/eddie-rs-resolved.log 2>&1 &
+RESOLVED_PID=$!
+
+ready=0
+for _ in $(seq 1 50); do
+    if resolvectl status >/dev/null 2>&1; then ready=1; break; fi
+    sleep 0.1
+done
+[[ "${ready}" == 1 ]] || fail_with_logs
+
+cat >/etc/eddie-rs/helper.toml <<'EOF'
+socket_path = "/run/eddie-rs/helper.sock"
+socket_gid = 0
+allowed_uids = [0]
+EOF
+chmod 600 /etc/eddie-rs/helper.toml
+
+./target/debug/eddie-rs-helper --config /etc/eddie-rs/helper.toml >/tmp/eddie-rs-helper.log 2>&1 &
+HELPER_PID=$!
+for _ in $(seq 1 50); do
+    [[ -S "${SOCKET}" ]] && break
+    sleep 0.1
+done
+[[ -S "${SOCKET}" ]] || fail_with_logs
+
+PRIVATE_KEY="$(wg genkey)"
+PEER_PRIVATE="$(wg genkey)"
+PEER_PUBLIC="$(printf '%s' "${PEER_PRIVATE}" | wg pubkey)"
+PRESHARED_KEY="$(wg genpsk)"
+cat >/tmp/eddie-rs-e2e.conf <<EOF
+[Interface]
+PrivateKey = ${PRIVATE_KEY}
+Address = 10.66.66.2/32, fd00::2/128
+DNS = 10.66.66.1
+MTU = 1420
+
+[Peer]
+PublicKey = ${PEER_PUBLIC}
+PresharedKey = ${PRESHARED_KEY}
+AllowedIPs = 0.0.0.0/0, ::/0, 198.51.100.0/24
+Endpoint = 192.0.2.10:51820
+PersistentKeepalive = 25
+EOF
+chmod 600 /tmp/eddie-rs-e2e.conf
+unset PRIVATE_KEY PEER_PRIVATE PEER_PUBLIC PRESHARED_KEY
+
+./target/debug/eddie-rs validate --profile /tmp/eddie-rs-e2e.conf
+ip route add 198.51.100.0/24 dev lo
+./target/debug/eddie-rs --socket "${SOCKET}" connect --profile /tmp/eddie-rs-e2e.conf --kill-switch || fail_with_logs
+./target/debug/eddie-rs --socket "${SOCKET}" status | grep -q 'Interface présente' || fail_with_logs
+ip link show dev eddie-rs0 >/dev/null || fail_with_logs
+ip rule show pref 32764 | grep -q . || fail_with_logs
+ip route show 198.51.100.0/24 | grep -q 'dev lo' || fail_with_logs
+ip route show table 51820 198.51.100.0/24 | grep -q 'dev eddie-rs0' || fail_with_logs
+resolvectl dns eddie-rs0 | grep -q '10.66.66.1' || fail_with_logs
+nft list table inet eddie_rs | grep -q 'policy drop' || fail_with_logs
+nft list table inet eddie_rs | grep -Eq 'meta mark (== )?0x0*ca6c' || fail_with_logs
+nft list table inet eddie_rs | grep -q 'udp dport 51820' || fail_with_logs
+
+./target/debug/eddie-rs --socket "${SOCKET}" disconnect || fail_with_logs
+if ip link show dev eddie-rs0 >/dev/null 2>&1; then
+    echo "L’interface existe encore après disconnect" >&2
+    fail_with_logs
+fi
+if nft list table inet eddie_rs >/dev/null 2>&1; then
+    echo "La table nftables existe encore après disconnect" >&2
+    fail_with_logs
+fi
+if ip rule show pref 32764 | grep -q .; then
+    echo "La règle de policy routing existe encore après disconnect" >&2
+    fail_with_logs
+fi
+ip route show 198.51.100.0/24 | grep -q 'dev lo' || fail_with_logs
+if [[ -e /run/eddie-rs/state.json ]]; then
+    echo "L’état root existe encore après disconnect" >&2
+    fail_with_logs
+fi
+ip route del 198.51.100.0/24 dev lo
+
+# --- Scénario keep-lan : les sous-réseaux connectés restent hors tunnel ---
+ip route add 198.51.100.0/24 dev lo
+./target/debug/eddie-rs --socket "${SOCKET}" connect --profile /tmp/eddie-rs-e2e.conf --keep-lan --kill-switch || fail_with_logs
+# La route LAN est copiée dans la table dédiée via son device physique (lo ici),
+# alors que le défaut passe par le tunnel.
+ip route show table 51820 198.51.100.0/24 | grep -q 'dev lo' || fail_with_logs
+ip route show table 51820 default | grep -q 'dev eddie-rs0' || fail_with_logs
+# Le Network Lock autorise explicitement ce sous-réseau découvert par le helper.
+nft list table inet eddie_rs | grep -q 'daddr 198.51.100.0/24 accept' || fail_with_logs
+./target/debug/eddie-rs --socket "${SOCKET}" disconnect || fail_with_logs
+# La route LAN d'origine dans la table principale est intacte, et la table
+# dédiée ne contient plus la copie.
+ip route show 198.51.100.0/24 | grep -q 'dev lo' || fail_with_logs
+if ip route show table 51820 198.51.100.0/24 | grep -q .; then
+    echo "La copie LAN existe encore dans la table dédiée après disconnect" >&2
+    fail_with_logs
+fi
+ip route del 198.51.100.0/24 dev lo
+
+echo "E2E WireGuard/helper/DNS/nftables : OK"

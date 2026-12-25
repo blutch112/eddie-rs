@@ -1,0 +1,58 @@
+# Configuration du client AirVPN d'eddie-rs (WireGuard uniquement).
+# Emplacement par défaut : ~/.config/eddie-rs/airvpn.toml
+# Toutes les clés sont optionnelles ; les valeurs ci-dessous sont les défauts.
+# Le fichier doit vous appartenir (ou à root) et ne doit pas être inscriptible
+# par le groupe ou les autres ; les liens symboliques sont refusés.
+
+# Fichier d'identifiants (0600 obligatoire, O_NOFOLLOW à la lecture).
+# Défaut : <répertoire de ce fichier>/airvpn-credentials.toml
+# credentials_file = "/home/vincent/.config/eddie-rs/airvpn-credentials.toml"
+
+# Répertoire du cache manifest.xml / user.xml (fichiers 0600).
+# ATTENTION : user.xml contient les clés privées WireGuard du compte.
+# Défaut : <répertoire de ce fichier>/cache
+# cache_dir = "/home/vincent/.config/eddie-rs/cache"
+
+# URLs de bootstrap. Défaut : la liste livrée avec Eddie (HTTP + enveloppe
+# RSA/AES, clé RSA-4096 épinglée dans le binaire). Si require_tls = true,
+# seules les URLs https:// sont contactées, avec vérification TLS stricte.
+# bootstrap_urls = ["http://63.33.78.166", "http://bootme.org"]
+# require_tls = false
+
+# Vérification d'autorisation act=connect avant chaque connexion.
+# Défaut : false = la vérification est OBLIGATOIRE et son échec (réseau,
+# identifiants, réponse inattendue) BLOQUE la connexion (fail-closed).
+# Ne passer à true que pour un dépannage hors ligne assumé.
+# skip_connect_check = false
+
+# Nom de la clé AirVPN à utiliser (défaut : "Default", sinon l'unique clé ;
+# sans "Default" et avec plusieurs clés, --key est obligatoire).
+# key = "Default"
+
+# Famille d'adresses pour l'endpoint : ipv4-ipv6 (défaut Eddie), ipv6-ipv4,
+# ipv4-only ou ipv6-only. entry_index des modes est un index par famille.
+# entry_ip_layer = "ipv4-ipv6"
+
+# MTU de l'interface WireGuard (défaut : non fixé, choix du noyau/helper).
+# Eddie utilise 1320 par défaut.
+# mtu = 1320
+
+# Timeout par requête bootstrap et taille maximale de réponse.
+# timeout_secs = 20
+# max_response_bytes = 4194304
+
+# Identité client envoyée au bootstrap AirVPN.
+# software : nom du client, NON filtré par le serveur (défaut : eddie-rs_0.1.0).
+# version : version protocolaire, FILTRÉE par le serveur. Défaut : "305"
+# (protocole d'Eddie 2.27.3), validé contre le service réel. Sans une version
+# supportée, le serveur répond « Incompatible version » avant l'authentification.
+# À mettre à jour si AirVPN relève la version minimale acceptée.
+# software = "eddie-rs_0.1.0"
+# version = "305"
+
+# Rotation de la clé RSA du bootstrap : toute clé différente proposée par le
+# manifest distant est REFUSÉE (protection contre un attaquant actif sur le
+# canal HTTP). Pour une rotation légitime annoncée par AirVPN, renseignez
+# manuellement la nouvelle clé RSA-4096 (module de 512 octets en Base64) :
+# rsa_modulus = "..."
+# rsa_exponent = "AQAB"

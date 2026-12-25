@@ -1,0 +1,5 @@
+# Exemple à adapter puis installer en root:root 0644 dans /etc/eddie-rs/helper.toml.
+# Remplacez les valeurs par le GID du groupe dédié et l’UID unique autorisé (id -u / id -g).
+socket_path = "/run/eddie-rs/helper.sock"
+socket_gid = 1000
+allowed_uids = [1000]
