@@ -20,7 +20,7 @@ Why faster than Eddie:
 - **automatic fastest-server selection**: `eddie-rs connect` (or `eddie-rs connect ch` for a country) ranks usable servers by measured RTT with bounded concurrent probes;
 - **fast disconnect/restore**: routes, DNS and firewall are restored in one pass from the journaled state.
 
-> **Status: functional, validated with a real AirVPN account on a real Fedora 45 VM**: login, real manifest (252 servers, 3 WireGuard UDP modes), profile generation with an account key, real WireGuard handshake and IPv4/IPv6 exits via AirVPN, automatic fastest-server selection (Menkalinan, 31.5 ms overall; Kaveh, 54.6 ms for `ch`), default key management. The Network Lock was validated on the same VM with `--keep-lan` (policy drop, endpoint flow allowed, LAN subnet allowed, full restore on disconnect), and NetworkManager coexistence on Fedora 45 Workstation. This is not a full Eddie replacement: no GUI, WireGuard only.
+> **Status: functional, validated with a real AirVPN account on real VMs running Fedora 45, Ubuntu 24.04 LTS and Debian 12**: login, real manifest (252 servers, 3 WireGuard UDP modes), profile generation with an account key, real WireGuard handshake and IPv4/IPv6 exits via AirVPN, automatic fastest-server selection (Menkalinan, ~30-40 ms overall; Kaveh for `ch`), default key management. The Network Lock was validated on all three distros with `--keep-lan` (policy drop, endpoint flow allowed, LAN subnet allowed, full restore on disconnect), and NetworkManager coexistence on Fedora 45 Workstation. This is not a full Eddie replacement: no GUI, WireGuard only.
 
 ## Architecture
 
@@ -244,7 +244,7 @@ eddie-rs disconnect
 
 `status` distinguishes four states: connected (recent handshake), interface present awaiting handshake, disconnected, and degraded (residual resources after a failed cleanup — re-run `disconnect`).
 
-**Shell completions.** There is no `completions` command by design: the bash/zsh/fish scripts are pre-generated, committed in `examples/completions/` and installed directly by `install.sh` (see [Installation](#installation)). `tests/completions_fresh.rs` fails if a committed script drifts from the CLI definition, and `tests/completions_bash.rs` sources the bash script in a real bash and simulates readline completion at every level, options included — verified functionally on the Fedora 45 VM.
+**Shell completions.** There is no `completions` command by design: the bash/zsh/fish scripts are pre-generated, committed in `examples/completions/` and installed directly by `install.sh` (see [Installation](#installation)). `tests/completions_fresh.rs` fails if a committed script drifts from the CLI definition, and `tests/completions_bash.rs` sources the bash script in a real bash and simulates readline completion at every level, options included — verified functionally on the Fedora 45, Ubuntu 24.04 and Debian 12 VMs. `install.sh` probes several standard target directories per shell and creates the primary one when missing, so completions work across distro variants (e.g. minimal Debian cloud images without zsh/fish installed).
 
 **Warning:** the Network Lock applies `policy drop` and only allows, outside the tunnel, loopback, the marked WireGuard flow to the endpoint IP and UDP port, and — with `--keep-lan` — the discovered directly-connected subnets. It can cut access to the LAN, DHCP and other services. Test it first in a disposable environment and keep an out-of-tunnel recovery means.
 
@@ -317,7 +317,7 @@ Residual risk assumed and documented in [SECURITY.md](SECURITY.md): AES-CBC with
 - `act=connect` **fail-closed** (see above), with a required `<connect>` root, and the key cache is bound to the account: a `login` different from the configured credentials is refused, **including** with `skip_connect_check` (which only disables the network call);
 - manifest freshness is enforced (`next_update`: blocks `connect` in normal mode) and `force_reauth_ts` blocks profile generation;
 - the client honestly identifies as `eddie-rs_<version>` in `software` (not filtered by the server, observed on the real service) and sends `version = "305"` by default: **this is the protocol version that is filtered** by AirVPN ("Incompatible version" otherwise), validated on the real service; update it if AirVPN raises the minimum version;
-- **validated on the real service with a real account** (Fedora 45 VM): login, real manifest (252 servers, 3 WireGuard UDP modes), profile generation with an account key, real WireGuard handshake, bidirectional traffic and IPv4/IPv6 exits via the chosen server (AirVPN ranges); the AirVPN DNS is applied by resolvectl; automatic selection measured Menkalinan at 31.5 ms overall and Kaveh at 54.6 ms for country `ch`.
+- **validated on the real service with a real account** (Fedora 45, Ubuntu 24.04 LTS and Debian 12 VMs): login, real manifest (252 servers, 3 WireGuard UDP modes), profile generation with an account key, real WireGuard handshake, bidirectional traffic and IPv4/IPv6 exits via the chosen server (AirVPN ranges); the AirVPN DNS is applied by resolvectl; automatic selection measured Menkalinan at ~30-40 ms overall and Kaveh for country `ch`.
 
 ## NetworkManager
 
@@ -336,7 +336,7 @@ Coexistence with NetworkManager is validated on Fedora 45 Workstation: NetworkMa
 
 ## Security and limits
 
-See [SECURITY.md](SECURITY.md) for the full threat model. Validated: 118 tests under Podman (clippy `-D warnings`, `cargo fmt --check` clean), the privileged E2E namespace (WireGuard, DNS, routes, nftables, keep-lan), and a real AirVPN account on a real Fedora 45 VM — including the Network Lock with `--keep-lan`, NetworkManager coexistence, automatic server selection, and the flat release tarball installation with its `SHA256SUMS` check. Honest remaining limits: no GUI; the helper serves a single UID by design; the AES-CBC-without-MAC malleability of the AirVPN bootstrap protocol (details in [SECURITY.md](SECURITY.md)). All examples and tests use documentation IP ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) — never real account data.
+See [SECURITY.md](SECURITY.md) for the full threat model. Validated: 124 tests under Podman (clippy `-D warnings`, `cargo fmt --check` clean), the privileged E2E namespace (WireGuard, DNS, routes, nftables, keep-lan), and a real AirVPN account on real Fedora 45, Ubuntu 24.04 and Debian 12 VMs — including the Network Lock with `--keep-lan`, NetworkManager coexistence, automatic server selection, and the flat release tarball installation with its `SHA256SUMS` check. Honest remaining limits: no GUI; the helper serves a single UID by design; the AES-CBC-without-MAC malleability of the AirVPN bootstrap protocol (details in [SECURITY.md](SECURITY.md)). All examples and tests use documentation IP ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) — never real account data.
 
 ## Contributing
 
