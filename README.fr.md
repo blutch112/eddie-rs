@@ -4,22 +4,22 @@ Réécriture défensive en Rust d’un client VPN Linux inspiré d’Eddie/AirVP
 
 > **Langue :** cette documentation est également disponible en [anglais](README.md). L’anglais est la langue par défaut de la documentation ; voir [docs/TRANSLATIONS.md](docs/TRANSLATIONS.md) pour ajouter une traduction.
 
-> **État : MVP fonctionnel, validé avec un vrai compte AirVPN sur une VM Fedora 45 réelle** : login, manifest réel (252 serveurs, 3 modes WireGuard UDP), génération de profil avec une clé du compte, handshake WireGuard réel et sortie IPv4/IPv6 via AirVPN. Le helper a aussi été validé sur VM (application et nettoyage complets, route par défaut préservée). Ce n'est pas encore un remplacement complet d'Eddie (pas de GUI, pas de sélection automatique du serveur, pas d'OpenVPN).
+> **État : fonctionnel, validé avec un vrai compte AirVPN sur une VM Fedora 45 réelle** : login, manifest réel (252 serveurs, 3 modes WireGuard UDP), génération de profil avec une clé du compte, handshake WireGuard réel et sortie IPv4/IPv6 via AirVPN, sélection automatique du serveur le plus rapide, gestion de la clé par défaut. Le helper a aussi été validé sur VM (application et nettoyage complets, route par défaut préservée). Ce n'est pas encore un remplacement complet d'Eddie (pas de GUI, pas d'OpenVPN).
 
 ## Architecture
 
 ```text
-eddie-rs (UID utilisateur)
-    │ JSON ligne, 64 Kio maximum
+eddie-rs (user UID)
+    │ line-delimited JSON, 64 KiB maximum
     ▼
 Unix socket /run/eddie-rs/helper.sock
-    │ SO_PEERCRED + un seul UID autorisé
+    │ SO_PEERCRED + a single allowed UID
     ▼
-eddie-rs-helper (root, capacités réduites)
-    ├── ip : lien, adresses, MTU, routes et policy routing
-    ├── wg : configuration WireGuard du noyau
-    ├── resolvectl : DNS par interface et restauration
-    └── nft : Network Lock optionnel
+eddie-rs-helper (root, reduced capabilities)
+    ├── ip : link, addresses, MTU, routes and policy routing
+    ├── wg : kernel WireGuard configuration
+    ├── resolvectl : per-interface DNS and restoration
+    └── nft : optional Network Lock
 ```
 
 Le helper ne lance **jamais de shell**. Les exécutables sont recherchés dans des emplacements système fixes, avec un `PATH` minimal. Les profils et requêtes ne sont jamais journalisés en clair.
@@ -39,7 +39,13 @@ Le helper ne lance **jamais de shell**. Les exécutables sont recherchés dans d
 - statut distinguant interface présente, handshake récent et état dégradé ;
 - configuration WireGuard transmise par `memfd`, sans fichier de clés sur disque ;
 - intégration **AirVPN** : authentification (`act=user`), manifest des serveurs (`act=manifest`), autorisation de connexion (`act=connect`) et génération d'un profil validé réutilisant le helper existant ;
-- configuration interactive des identifiants (`eddie-rs init`, saisie masquée du mot de passe) et completions shell (`eddie-rs completions`) pour bash, zsh et fish ;
+- configuration interactive des identifiants (`eddie-rs init`, saisie masquée du mot de passe) et completions shell (`eddie-rs completions`) pour bash, zsh et fish, avec installation en une commande (`completions <shell> --install`, à l’échelle du système via sudo ou `--user` sans root, répertoires cibles propres à la distribution sondés automatiquement) ;
+- **clé WireGuard par défaut** choisie parmi les clés existantes du compte (`eddie-rs profiles`, `eddie-rs profiles default <name>` / `--clear`), persistée dans la configuration ;
+- **sélection automatique du serveur** : `eddie-rs connect` connecte le serveur le plus rapide (RTT mesuré via des sondes `ping` concurrentes bornées, repli sur heuristique de charge), `eddie-rs connect ch` restreint à un pays ;
+- **informations du compte** (`eddie-rs account`) : login, expiration de l’abonnement, adresses des clés et DNS — lecture seule, jamais de clé privée ;
+- **internationalisation à l’exécution** : toutes les chaînes affichées à l’utilisateur sont en anglais dans le source et traduites à l’exécution (catalogue français inclus) ; la langue est détectée via `EDDIE_RS_LANG`/`LC_ALL`/`LC_MESSAGES`/`LANG` ;
+- **journalisation** pour le débogage : `-v`/`-vv`/`-vvv` sur stderr et `--log-file <path>` (mode `0600`), sans aucun secret ;
+- workflow CI (format, clippy `-D warnings`, tests, build release) et guide de contribution dans `CONTRIBUTING.md` ;
 - bootstrap AirVPN avec clé RSA **épinglée**, rotations du manifest refusées par défaut, aucune redirection HTTP suivie, réponses bornées et XML strict ;
 - identifiants et cache de clés en `0600` avec `O_NOFOLLOW`, secrets zéroisés ;
 - tests unitaires avec faux exécuteur système, serveur mock AirVPN rejouant le protocole chiffré et E2E dans un namespace jetable.
@@ -56,9 +62,9 @@ Le helper ne lance **jamais de shell**. Les exécutables sont recherchés dans d
 Aucune installation de Rust n’est nécessaire sur l’hôte. L’image de build est épinglée par version et par digest dans `Containerfile`, et les dépendances Cargo sont verrouillées dans `Cargo.lock`.
 
 ```bash
-./scripts/podman-test.sh       # 96 tests unitaires, mock AirVPN et CLI
-./scripts/podman-e2e.sh        # tunnel, DNS, routes, keep-lan et nftables dans un namespace jetable
-./scripts/podman-build.sh      # binaires release avec Cargo.lock
+./scripts/podman-test.sh       # unit tests, mock AirVPN and CLI
+./scripts/podman-e2e.sh        # tunnel, DNS, routes, keep-lan and nftables in a disposable namespace
+./scripts/podman-build.sh      # release binaries with Cargo.lock
 ```
 
 La passe E2E démarre un bus D-Bus et `systemd-resolved` privés, génère des clés jetables, connecte avec `--kill-switch`, vérifie l’interface, les routes, le DNS et nftables, puis déconnecte et contrôle la suppression. Une route LAN préexistante chevauchant `AllowedIPs` doit rester intacte dans la table principale. Un scénario dédié connecte avec `--keep-lan --kill-switch` et vérifie que le sous-réseau connecté est copié dans la table dédiée via son device physique, que la route par défaut passe par le tunnel, que le Network Lock autorise explicitement le sous-réseau découvert, et que la déconnexion supprime la copie en laissant la route d’origine de la table principale intacte. Le réseau de l’hôte n’est pas modifié.
@@ -132,22 +138,25 @@ Reconnectez votre session utilisateur après l’ajout au groupe.
 |---|---|
 | `eddie-rs init [--login <login>] [--password-stdin] [--force] [--no-login]` | Écrit les identifiants AirVPN (saisie masquée), puis authentifie |
 | `eddie-rs login` | Authentifie et met en cache le manifest et les clés du compte |
-| `eddie-rs servers [--country <code>] [--search <texte>] [--limit <n>] [--refresh]` | Liste les serveurs AirVPN dans un tableau, avec filtres |
-| `eddie-rs connect <serveur> [--key <nom>] [--port <udp>] [--keep-lan] [--kill-switch]` | Connecte un serveur AirVPN via le helper root |
-| `eddie-rs connect --profile <fichier> [--keep-lan] [--kill-switch]` | Connecte avec un profil WireGuard `.conf` local |
+| `eddie-rs servers [--country <code>] [--search <text>] [--limit <n>] [--refresh]` | Liste les serveurs AirVPN dans un tableau, avec filtres |
+| `eddie-rs connect [server\|cc] [--key <name>] [--port <udp>] [--keep-lan] [--kill-switch]` | Connexion : serveur le plus rapide au global, le plus rapide dans le pays `cc`, ou un serveur donné |
+| `eddie-rs connect --profile <file> [--keep-lan] [--kill-switch]` | Connexion avec un profil WireGuard `.conf` local |
 | `eddie-rs disconnect` | Supprime le tunnel et restaure DNS, routes et pare-feu |
 | `eddie-rs status` | Affiche l’état du tunnel sans dévoiler les clés |
-| `eddie-rs validate --profile <fichier>` | Valide un profil `.conf` local sans le connecter |
-| `eddie-rs completions <bash\|zsh\|fish>` | Génère le script de completion shell |
+| `eddie-rs validate --profile <file>` | Valide un profil `.conf` local sans le connecter |
+| `eddie-rs profiles` | Liste les clés WireGuard du compte et le marqueur par défaut |
+| `eddie-rs profiles default <name> \| --clear` | Définit ou efface la clé WireGuard par défaut |
+| `eddie-rs account` | Affiche les informations du compte (lecture seule, sans secrets) |
+| `eddie-rs completions <bash\|zsh\|fish> [--install] [--user]` | Génère ou installe un script de completion shell |
 
-Options globales : `--socket <chemin>` (socket Unix du helper, défaut `/run/eddie-rs/helper.sock`) et `--config <fichier>` (configuration AirVPN, défaut `~/.config/eddie-rs/airvpn.toml`, `$XDG_CONFIG_HOME` respecté).
+Options globales : `--socket <path>` (socket Unix du helper, défaut `/run/eddie-rs/helper.sock`), `--config <file>` (fichier de configuration AirVPN, défaut `~/.config/eddie-rs/airvpn.toml`, `$XDG_CONFIG_HOME` respecté), `-v`/`-vv`/`-vvv` (verbosité de journalisation) et `--log-file <path>` (fichier de journal de debug, mode `0600`).
 
 ### Premiers pas : `init` et `login`
 
 ```bash
 eddie-rs init
-# Demande le login et le mot de passe AirVPN (saisie masquée, jamais affichée ni journalisée),
-# écrit ~/.config/eddie-rs/airvpn-credentials.toml (mode 0600), puis authentifie.
+# Asks for the AirVPN login and password (hidden prompt, never echoed nor logged),
+# writes ~/.config/eddie-rs/airvpn-credentials.toml (mode 0600), then authenticates.
 ```
 
 Options de `init` :
@@ -158,8 +167,8 @@ Options de `init` :
 - `--no-login` : écrire uniquement le fichier d’identifiants, sans authentifier ensuite.
 
 ```bash
-eddie-rs login       # authentifie et met en cache manifest + clés
-eddie-rs servers     # liste les serveurs depuis le cache
+eddie-rs login       # authenticate and cache the manifest + keys
+eddie-rs servers     # list the servers from the cache
 ```
 
 `login` récupère le manifest et le nœud utilisateur **avant toute écriture**, puis les persiste en paire (le nœud utilisateur d’abord, le manifest ensuite) afin de ne jamais mélanger deux générations de cache. La commande affiche un tableau récapitulatif (authentification, noms des clés WireGuard, nombre de serveurs/modes) et avertit lorsque le serveur demande une réauthentification (`force_reauth_ts`).
@@ -167,11 +176,11 @@ eddie-rs servers     # liste les serveurs depuis le cache
 ### Lister les serveurs : `servers`
 
 ```bash
-eddie-rs servers                    # tous les serveurs du manifest en cache
-eddie-rs servers --country de       # filtre sur le code pays (ex. : de, nl, ch)
-eddie-rs servers --search aldebaran # sous-chaîne sur le nom ou la ville, insensible à la casse
-eddie-rs servers --limit 10         # limite le nombre de lignes affichées
-eddie-rs servers --refresh          # recharge le manifest pour affichage seul (jamais persisté)
+eddie-rs servers                    # all servers from the cached manifest
+eddie-rs servers --country de       # filter by country code (e.g. de, nl, ch)
+eddie-rs servers --search aldebaran # substring on name or city, case-insensitive
+eddie-rs servers --limit 10         # cap the number of rows displayed
+eddie-rs servers --refresh          # reload the manifest for display only (never persisted)
 ```
 
 La sortie affiche les ports WireGuard UDP, puis un tableau (serveur, pays, ville, IP d’entrée, état : disponible / indisponible / entrée invalide), puis le compte des serveurs affichés/correspondants/total. `--refresh` n’écrit pas le cache : seule la commande `login` persiste le manifest **et** les clés de la même génération. En mode normal, un manifest périmé (`next_update` dépassé) **bloque** `connect` ; seul `skip_connect_check = true` permet de travailler hors ligne avec un cache ancien.
@@ -179,18 +188,56 @@ La sortie affiche les ports WireGuard UDP, puis un tableau (serveur, pays, ville
 ### Connexion : `connect`
 
 ```bash
-eddie-rs connect Aldebaran                         # génère le profil et connecte via le helper
-eddie-rs connect Aldebaran --key <nom-de-clé> --port 443   # choisit la clé du compte et le port UDP
-eddie-rs connect Aldebaran --keep-lan              # garde les sous-réseaux LAN connectés hors tunnel
-eddie-rs connect Aldebaran --kill-switch           # active le Network Lock nftables
-eddie-rs connect --profile ~/.config/eddie-rs.conf # profil .conf local au lieu d’un serveur AirVPN
+eddie-rs connect                                   # fastest server overall (needs a default key)
+eddie-rs connect ch                                # fastest server in Switzerland
+eddie-rs connect Aldebaran                         # a specific server
+eddie-rs connect Aldebaran --key <key-name> --port 443   # choose the account key and UDP port
+eddie-rs connect Aldebaran --keep-lan              # keep directly-connected LAN subnets outside the tunnel
+eddie-rs connect Aldebaran --kill-switch           # enable the nftables Network Lock
+eddie-rs connect --profile ~/.config/eddie-rs.conf # local .conf profile instead of an AirVPN server
 eddie-rs status
 eddie-rs disconnect
 ```
 
-Options de `connect` : `--key <nom>` (nom de la clé AirVPN ; défaut : réglage `key` de la configuration, sinon `Default`, sinon l’unique clé disponible ; les clés dupliquées sont refusées), `--port <udp>` (défaut : premier mode WireGuard du manifest), `--keep-lan`, `--kill-switch`. `--profile` est incompatible avec le nom de serveur.
+Options de `connect` : `--key <name>` (nom de la clé AirVPN ; défaut : réglage `key` de la configuration, sinon `Default`, sinon l’unique clé disponible ; les clés dupliquées sont refusées), `--port <udp>` (défaut : premier mode WireGuard du manifest), `--keep-lan`, `--kill-switch`. `--profile` est incompatible avec l’argument serveur.
+
+**Sélection automatique.** Sans argument, ou avec un code pays de 2 lettres, `connect` sélectionne le serveur automatiquement parmi les candidats utilisables (IP d’entrée valides, non signalés comme fermés). La sélection classe par **RTT mesuré** : le binaire `ping` sonde une liste restreinte de 12 serveurs concurremment, chaque sonde bornée à quelques secondes, sans shell et sans root. Si `ping` est indisponible ou qu’aucune sonde ne répond, une **heuristique de charge** prend le relais (moins d’utilisateurs actuels, puis meilleur score de base AirVPN). Le serveur choisi, le pays et la raison de la sélection sont affichés. La sélection automatique requiert une clé déterminée : `--key`, la clé par défaut configurée (voir ci-dessous), ou l’unique clé du compte. « Le plus rapide » approxime « le plus proche » : aucune donnée de distance géographique n’est utilisée, seulement la latence réseau.
 
 Avant de connecter, le client vérifie que les clés en cache appartiennent au compte configuré, que le manifest est frais, et demande à AirVPN l’autorisation de connexion (`act=connect`, **fail-closed** : identifiants illisibles, erreur réseau ou réponse inattendue bloquent la connexion ; seul le réglage de dépannage explicite `skip_connect_check = true` permet de passer outre).
+
+### Profils et clé par défaut : `profiles`
+
+```bash
+eddie-rs profiles                     # list the account's WireGuard keys (name, default, IPs, DNS)
+eddie-rs profiles default Yoga        # use the "Yoga" key by default (persisted in airvpn.toml)
+eddie-rs profiles default --clear     # remove the default
+```
+
+La clé par défaut est stockée sous `key = "<name>"` dans le fichier de configuration (réécrit en mode `0600`, autres réglages et commentaires préservés) et est utilisée par chaque `connect` sans `--key`. Le nom doit correspondre à une clé existante du nœud de compte en cache. L’API AirVPN est en **lecture seule** : les clés ne peuvent pas être créées ni renommées à distance ; seule la sélection locale par défaut est modifiable.
+
+### Informations du compte : `account`
+
+```bash
+eddie-rs account
+```
+
+Affiche le login, l’expiration de l’abonnement, l’horodatage de la dernière authentification et le tableau des clés WireGuard (adresses et DNS, marqueur par défaut). **Les clés privées et prépartagées ne sont jamais affichées.** La modification à distance n’est pas supportée par l’API AirVPN ; utilisez `profiles default` pour la clé locale par défaut.
+
+### Completions shell : `completions`
+
+```bash
+eddie-rs completions bash                 # print the script to stdout
+eddie-rs completions zsh --install        # install system-wide (re-runs through sudo if needed)
+eddie-rs completions fish --install --user   # install for the current user only, no root
+```
+
+L’installation sonde plusieurs répertoires cibles standard pour gérer les variantes de distributions : bash (`/usr/share/bash-completion/completions`, `/etc/bash_completion.d`), zsh (`/usr/share/zsh/site-functions`, `/usr/local/share/zsh/site-functions` ; utilisateur : `~/.zfunc` avec une note `fpath`), fish (`/usr/share/fish/vendor_completions.d`, `/etc/fish/completions` ; utilisateur : `~/.config/fish/completions`). L’installation utilisateur respecte `XDG_DATA_HOME`/`XDG_CONFIG_HOME`.
+
+### Internationalisation et journalisation
+
+Toutes les chaînes affichées à l’utilisateur sont **en anglais dans le source** et traduites à l’exécution ; un catalogue **français** est inclus. La langue est détectée au démarrage via `EDDIE_RS_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANG` (les valeurs commençant par `fr` sélectionnent le français, toute autre valeur l’anglais). Voir [docs/TRANSLATIONS.md](docs/TRANSLATIONS.md) pour contribuer une autre langue.
+
+La journalisation aide à déboguer les futurs problèmes : `-v` (info), `-vv` (debug), `-vvv` (trace) sur stderr, `--log-file <path>` écrit les événements de niveau debug dans un fichier créé en mode `0600` ; `RUST_LOG` remplace les directives. **Jamais** d’identifiant, de clé, de corps XML ou de charge IPC journalisés — seulement des hôtes, temporisations, comptes et décisions de sélection.
 
 ### Sémantique de `--keep-lan`
 
@@ -199,7 +246,7 @@ Désactivé par défaut. Lorsqu’il est activé :
 - le **helper root découvre lui-même les sous-réseaux directement connectés** (`ip -o route show table main scope link`, IPv4 et IPv6) avant tout changement de pare-feu ou de routes ; le client ne fournit aucun préfixe. La découverte est plafonnée à 64 sous-réseaux, dédupliquée, exclut l’interface du tunnel et valide les noms de devices ;
 - chaque sous-réseau découvert est ajouté dans la **table de routage dédiée 51820 via son device physique**, si bien que le trafic LAN reste hors tunnel tandis que la route par défaut passe par le tunnel ;
 - **le LAN gagne sur correspondance de préfixe exacte** : si un sous-réseau découvert correspond exactement à un `AllowedIP`, aucune route de tunnel n’est ajoutée pour ce préfixe ;
-- avec `--kill-switch`, le Network Lock nftables reçoit une **règle accept par sous-réseau découvert** (`oifname != "eddie-rs0" ip/ip6 daddr <sous-réseau> accept`), en plus du loopback, de l’interface du tunnel et du flux WireGuard marqué vers l’endpoint ;
+- avec `--kill-switch`, le Network Lock nftables reçoit une **règle accept par sous-réseau découvert** (`oifname != "eddie-rs0" ip/ip6 daddr <subnet> accept`), en plus du loopback, de l’interface du tunnel et du flux WireGuard marqué vers l’endpoint ;
 - toutes ces routes sont enregistrées dans l’état root et supprimées à la `disconnect` ; les routes d’origine de la table principale ne sont jamais modifiées.
 
 Seuls les sous-réseaux directement connectés (`scope link`) sont préservés : un LAN joignable via une passerelle ne l’est pas.
@@ -207,10 +254,10 @@ Seuls les sous-réseaux directement connectés (`scope link`) sont préservés :
 ### Autres commandes
 
 ```bash
-eddie-rs validate --profile ~/.config/eddie-rs.conf # valider un profil sans le connecter
-eddie-rs status                                     # tableau d’état
+eddie-rs validate --profile ~/.config/eddie-rs.conf # validate a profile without connecting
+eddie-rs status                                     # state table
 eddie-rs disconnect
-eddie-rs completions bash | sudo tee /usr/share/bash-completion/completions/eddie-rs
+eddie-rs completions bash                           # generate a completion script
 ```
 
 `status` distingue quatre états : connecté (handshake récent), interface présente en attente de handshake, déconnecté, et dégradé (ressources résiduelles après un nettoyage en échec — relancer `disconnect`).
@@ -224,7 +271,7 @@ Le profil doit être un fichier régulier vous appartenant, en `0600`, sans lien
 ```bash
 cp examples/wg-example.conf ~/.config/eddie-rs.conf
 chmod 600 ~/.config/eddie-rs.conf
-# Remplacer les valeurs factices par celles du fournisseur.
+# Replace the dummy values with those of your provider.
 
 eddie-rs validate --profile ~/.config/eddie-rs.conf
 eddie-rs connect --profile ~/.config/eddie-rs.conf
@@ -251,7 +298,7 @@ mkdir -p ~/.config/eddie-rs
 cp examples/airvpn.toml ~/.config/eddie-rs/airvpn.toml
 cp examples/airvpn-credentials.toml ~/.config/eddie-rs/airvpn-credentials.toml
 chmod 600 ~/.config/eddie-rs/airvpn-credentials.toml
-# Éditer le fichier d'identifiants avec vos vrais login/password AirVPN, ou lancer : eddie-rs init
+# Edit the credentials file with your real AirVPN login/password, or run: eddie-rs init
 ```
 
 Le fichier d'identifiants est refusé s'il est un lien symbolique, s'il ne vous appartient pas ou si ses permissions dépassent `0600`. Le fichier de configuration est lui aussi protégé (`O_NOFOLLOW`, propriétaire utilisateur ou root, pas d'écriture groupe/autres) car il contrôle les URL bootstrap et la clé RSA de confiance. Le cache (`~/.config/eddie-rs/cache/user.xml`) **contient les clés privées WireGuard du compte** : il est écrit en `0600` via un fichier temporaire au nom aléatoire en `O_EXCL` puis renommage atomique, et ne doit pas être partagé ni commité.
@@ -296,6 +343,10 @@ Risque résiduel assumé et documenté dans [SECURITY.md](SECURITY.md) : AES-CBC
 ## Sécurité et limites
 
 Voir [SECURITY.md](SECURITY.md) (version française : [SECURITY.fr.md](SECURITY.fr.md)). Le fonctionnement du noyau, de nftables et de systemd-resolved a été validé dans le namespace E2E fourni **et sur une VM Fedora 45 réelle** (application et nettoyage complets d'un tunnel factice, route par défaut préservée), et le flux AirVPN a été validé contre le **vrai service avec un vrai compte** (login, manifest de 252 serveurs, génération de profil, handshake WireGuard, sorties IPv4/IPv6). Restent à tester en conditions réelles : le Network Lock (`--kill-switch`) sur une machine réelle, NetworkManager et le service systemd durci.
+
+## Contribuer
+
+Voir [CONTRIBUTING.md](CONTRIBUTING.md) : workflow de build/test basé sur Podman, les vérifications CI qui doivent rester vertes (`.github/workflows/ci.yml`), les règles du catalogue i18n et les règles de sécurité non négociables. Le workflow CI et cette documentation doivent être mis à jour ensemble avec toute évolution du processus de développement.
 
 ## Licence et attribution
 

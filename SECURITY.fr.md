@@ -39,7 +39,7 @@ Le Network Lock est désactivé par défaut. Lorsqu’il est demandé, une seule
 - loopback ;
 - l’interface `eddie-rs0` ;
 - hors tunnel, le flux avec marque `0xca6c`, vers l’IP de l’endpoint et son port UDP exact ;
-- avec `--keep-lan`, chaque sous-réseau directement connecté découvert par le helper (`ip`/`ip6 daddr <sous-réseau> accept`).
+- avec `--keep-lan`, chaque sous-réseau directement connecté découvert par le helper (`ip`/`ip6 daddr <subnet> accept`).
 
 Cela peut interrompre LAN, DHCP et autres communications. La suppression rétablit d’abord nftables et le DNS, puis supprime les routes, règles et le lien enregistrés.
 
@@ -49,9 +49,30 @@ Désactivé par défaut. Lorsqu’il est demandé, le **helper root découvre lu
 
 Chaque sous-réseau découvert est ajouté dans la table dédiée `51820` via son device physique, et **gagne sur correspondance de préfixe exacte** avec un `AllowedIP` (aucune route de tunnel n’est ajoutée pour ce préfixe). Avec le Network Lock, une règle nftables accept est ajoutée par sous-réseau découvert. Toutes ces routes sont enregistrées dans `state.json` et supprimées à la `disconnect` ; la table principale n’est jamais modifiée. Seules les routes `scope link` sont considérées : un LAN joignable via une passerelle (non directement connecté) n’est pas préservé.
 
+## Sélection automatique du serveur
+
+`connect` sans nom de serveur (ou avec un code pays de 2 lettres) sélectionne un serveur automatiquement. Propriétés de sécurité :
+
+- les candidats sont restreints aux serveurs utilisables (IP d’entrée numériques valides, non signalés comme fermés) ; la validation d’endpoint existante s’applique inchangée au serveur sélectionné ;
+- la sonde de latence utilise le binaire `ping` système trouvé dans `PATH`, exécuté **sans shell**, avec **des IP numériques uniquement** (pas d’injection d’options : l’IP est parsée en `IpAddr` avant usage), un nombre de sondes borné et un timeout strict de 8 secondes par sonde ; la sonde s’exécute en utilisateur non privilégié et ne nécessite pas root ;
+- la liste restreinte est plafonnée à 12 serveurs et les sondes s’exécutent concurremment, si bien que la sélection reste bornée dans le temps ;
+- sans `ping`, ou si toutes les sondes échouent, une heuristique de charge (moins d’utilisateurs, puis score de base) est utilisée — attributs du manifest uniquement, aucune action réseau ;
+- l’autorisation AirVPN `act=connect` et tous les contrôles fail-closed s’appliquent toujours au serveur sélectionné, exactement comme pour un nom explicite.
+
+## Clé par défaut, données du compte et installation des completions
+
+- `profiles default <name>` valide le nom contre les clés du compte en cache, puis réécrit la configuration avec `toml_edit` (autres réglages et commentaires préservés) via le même chemin d’écriture protégé que les identifiants : mode `0600`, pas de suivi de lien symbolique, fichier temporaire au nom aléatoire en `O_EXCL`, renommage atomique. Le fichier de configuration conserve ses protections de lecture (`O_NOFOLLOW`, propriétaire utilisateur ou root, pas d’écriture groupe/autres).
+- `account` et `profiles` ne font que lire le nœud utilisateur en cache ; les clés privées et prépartagées ne sont jamais affichées (leur `Debug` reste masqué).
+- `completions <shell> --install` n’écrit qu’un script de completion généré dans des répertoires système fixes et bien connus (sondés par distribution) ou des répertoires utilisateur ; l’installation système ré-exécute le même binaire via `sudo` avec les arguments d’origine, et le fichier installé est en mode `0644`. `--user` ne nécessite aucun privilège.
+
+## Journalisation et internationalisation
+
+- La journalisation (`-v`, `--log-file`) n’inclut jamais d’identifiants, de clés privées/prépartagées, de corps XML ou de charges IPC : seulement des hôtes, temporisations, comptes et décisions de sélection. Le fichier de journal est créé en mode ajout avec permissions forcées à `0600`, même s’il existait déjà.
+- Les traductions sont un catalogue à correspondance exacte : une chaîne manquante ou dynamique retombe sur l’anglais. Les entrées de catalogue sont des données, pas du code ; elles ne peuvent pas altérer le flot de contrôle. Les messages de journal restent volontairement en anglais simple (langage canonique de débogage) et ne sont pas traduits.
+
 ## Validation effectuée et limites
 
-- 96 tests unitaires et CLI passent sous Podman ; Clippy passe avec `-D warnings` et `cargo fmt --check` est propre.
+- Les tests unitaires, CLI et d’intégration passent sous Podman (voir `scripts/podman-test.sh`) ; Clippy passe avec `-D warnings` et `cargo fmt --check` est propre. Les mêmes vérifications tournent en CI à chaque push et pull request (`.github/workflows/ci.yml`).
 - Le script E2E valide dans un namespace jetable la création WireGuard, les adresses IPv4/IPv6, le policy routing dédié, resolved, la transaction nftables et le nettoyage.
 - Le E2E vérifie aussi qu’une route LAN préexistante chevauchant `AllowedIPs` reste dans la table principale pendant et après le tunnel, et qu’un scénario `--keep-lan --kill-switch` copie le sous-réseau connecté dans la table dédiée via son device physique, l’autorise dans nftables, et supprime la copie à la déconnexion tandis que la route d’origine reste intacte.
 - Le module AirVPN est validé par des fixtures et un **serveur mock** qui ouvre l'enveloppe RSA, déchiffre les paramètres (`act`, `login`, `password`, `software`…) et chiffre ses réponses avec la clé de session du client, y compris **à travers un vrai serveur HTTP local** pour couvrir le transport ; les tests couvrent aussi les vecteurs NIST AES-256-CBC, le padding, les réponses corrompues ou trop grandes, les redirections, les rotations RSA refusées, les permissions de fichiers et de répertoires, les fuites de secrets dans `Debug` et les erreurs TOML, les profils générés invalides (endpoint loopback/privé/link-local/mappé, DNS absent, clés invalides, préfixe d'interface non host) et le fail-closed de `act=connect`.

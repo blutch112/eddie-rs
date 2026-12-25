@@ -49,9 +49,30 @@ Disabled by default. When requested, the **root helper discovers the directly-co
 
 Each discovered subnet is added to the dedicated table `51820` via its physical device, and **wins on an exact prefix match** with an `AllowedIP` (no tunnel route is added for that prefix). With the Network Lock, an nftables accept rule is added per discovered subnet. All these routes are recorded in `state.json` and removed on `disconnect`; the main table is never modified. Only `scope link` routes are considered: a LAN reachable through a gateway (not directly connected) is not preserved.
 
+## Automatic server selection
+
+`connect` without a server name (or with a 2-letter country code) selects a server automatically. Security properties:
+
+- candidates are restricted to usable servers (valid numeric entry IPs, not flagged as closed); the existing endpoint validation applies unchanged to the selected server;
+- latency probing uses the system `ping` binary found in `PATH`, executed **without a shell**, with **numeric IPs only** (no option injection: the IP is parsed as `IpAddr` before use), a bounded probe count and an 8-second hard timeout per probe; probing runs as the unprivileged user and needs no root;
+- the shortlist is capped at 12 servers and probes run concurrently, so selection stays time-bounded;
+- without `ping`, or if all probes fail, a load heuristic (fewest users, then base score) is used — manifest attributes only, no network action;
+- the AirVPN `act=connect` authorization and all fail-closed checks still apply to the selected server, exactly as for an explicit name.
+
+## Default key, account data and completions installation
+
+- `profiles default <name>` validates the name against the cached account keys, then rewrites the configuration with `toml_edit` (other settings and comments preserved) through the same protected write path as the credentials: mode `0600`, no symlink following, random temporary file in `O_EXCL`, atomic rename. The configuration file keeps its read protections (`O_NOFOLLOW`, user-or-root owner, no group/other write).
+- `account` and `profiles` only read the cached user node; private and preshared keys are never printed (their `Debug` stays masked).
+- `completions <shell> --install` writes only a generated completion script into fixed, well-known system directories (probed per distribution) or user directories; system-wide installation re-execs the same binary through `sudo` with the original arguments, and the installed file is mode `0644`. `--user` needs no privileges.
+
+## Logging and internationalization
+
+- Logging (`-v`, `--log-file`) never includes credentials, private/preshared keys, XML bodies or IPC payloads: only hosts, timings, counts and selection decisions. The log file is created in append mode with permissions forced to `0600`, even if it already existed.
+- Translations are an exact-match catalog: a missing or dynamic string falls back to English. Catalog entries are data, not code; they cannot alter control flow. Log messages intentionally remain plain English (canonical debugging language) and are not translated.
+
 ## Validation performed and limits
 
-- 96 unit and CLI tests pass under Podman; Clippy passes with `-D warnings` and `cargo fmt --check` is clean.
+- Unit, CLI and integration tests pass under Podman (see `scripts/podman-test.sh`); Clippy passes with `-D warnings` and `cargo fmt --check` is clean. The same checks run in CI on every push and pull request (`.github/workflows/ci.yml`).
 - The E2E script validates in a disposable namespace the WireGuard creation, IPv4/IPv6 addresses, dedicated policy routing, resolved, the nftables transaction and the cleanup.
 - The E2E also checks that a pre-existing LAN route overlapping `AllowedIPs` stays in the main table during and after the tunnel, and that a `--keep-lan --kill-switch` scenario copies the connected subnet into the dedicated table via its physical device, allows it in nftables, and removes the copy on disconnect while the original route stays intact.
 - The AirVPN module is validated by fixtures and a **mock server** that opens the RSA envelope, decrypts the parameters (`act`, `login`, `password`, `software`…) and encrypts its answers with the client's session key, including **through a real local HTTP server** to cover the transport; the tests also cover the NIST AES-256-CBC vectors, padding, corrupted or oversized answers, redirects, refused RSA rotations, file and directory permissions, secret leaks in `Debug` and TOML errors, invalid generated profiles (loopback/private/link-local/mapped endpoint, missing DNS, invalid keys, non-host interface prefix) and the fail-closed `act=connect`.

@@ -4,7 +4,7 @@ A defensive Rust rewrite of a Linux VPN client inspired by Eddie/AirVPN. The pro
 
 > **Language:** this documentation is also available in [French](README.fr.md). English is the default documentation language; see [docs/TRANSLATIONS.md](docs/TRANSLATIONS.md) to add a translation.
 
-> **Status: functional MVP, validated with a real AirVPN account on a real Fedora 45 VM**: login, real manifest (252 servers, 3 WireGuard UDP modes), profile generation with an account key, real WireGuard handshake and IPv4/IPv6 exit via AirVPN. The helper was also validated on the VM (full apply and cleanup, default route preserved). This is not yet a full Eddie replacement (no GUI, no automatic server selection, no OpenVPN).
+> **Status: functional, validated with a real AirVPN account on a real Fedora 45 VM**: login, real manifest (252 servers, 3 WireGuard UDP modes), profile generation with an account key, real WireGuard handshake and IPv4/IPv6 exit via AirVPN, automatic fastest-server selection, default key management. The helper was also validated on the VM (full apply and cleanup, default route preserved). This is not yet a full Eddie replacement (no GUI, no OpenVPN).
 
 ## Architecture
 
@@ -39,7 +39,13 @@ The helper **never spawns a shell**. Executables are looked up in fixed system l
 - status distinguishing interface present, recent handshake and degraded state;
 - WireGuard configuration passed through `memfd`, with no key file on disk;
 - **AirVPN** integration: authentication (`act=user`), server manifest (`act=manifest`), connection authorization (`act=connect`) and generation of a validated profile reusing the existing helper;
-- interactive credential setup (`eddie-rs init`, hidden password prompt) and shell completions (`eddie-rs completions`) for bash, zsh and fish;
+- interactive credential setup (`eddie-rs init`, hidden password prompt) and shell completions (`eddie-rs completions`) for bash, zsh and fish, with one-command installation (`completions <shell> --install`, system-wide via sudo or `--user` without root, distribution-specific target directories probed automatically);
+- **default WireGuard key** selected from the account's existing keys (`eddie-rs profiles`, `eddie-rs profiles default <name>` / `--clear`), persisted in the configuration;
+- **automatic server selection**: `eddie-rs connect` connects to the fastest server (measured RTT via bounded concurrent `ping` probes, load-heuristic fallback), `eddie-rs connect ch` restricts to a country;
+- **account information** (`eddie-rs account`): login, subscription expiration, key addresses and DNS — read-only, never any private key;
+- **runtime internationalization**: all user-facing strings are English in the source and translated at runtime (French catalog included); the language is detected from `EDDIE_RS_LANG`/`LC_ALL`/`LC_MESSAGES`/`LANG`;
+- **logging** for debugging: `-v`/`-vv`/`-vvv` on stderr and `--log-file <path>` (mode `0600`), without any secret;
+- CI workflow (format, clippy `-D warnings`, tests, release build) and contribution guide in `CONTRIBUTING.md`;
 - AirVPN bootstrap with **pinned** RSA key, manifest key rotations refused by default, no HTTP redirect followed, bounded responses and strict XML;
 - credentials and key cache in `0600` with `O_NOFOLLOW`, secrets zeroized;
 - unit tests with a fake system executor, a mock AirVPN server replaying the encrypted protocol and E2E in a disposable namespace.
@@ -56,7 +62,7 @@ The helper **never spawns a shell**. Executables are looked up in fixed system l
 No Rust installation is needed on the host. The build image is pinned by version and by digest in `Containerfile`, and the Cargo dependencies are locked in `Cargo.lock`.
 
 ```bash
-./scripts/podman-test.sh       # 96 unit tests, mock AirVPN and CLI
+./scripts/podman-test.sh       # unit tests, mock AirVPN and CLI
 ./scripts/podman-e2e.sh        # tunnel, DNS, routes, keep-lan and nftables in a disposable namespace
 ./scripts/podman-build.sh      # release binaries with Cargo.lock
 ```
@@ -133,14 +139,17 @@ Reconnect your user session after being added to the group.
 | `eddie-rs init [--login <login>] [--password-stdin] [--force] [--no-login]` | Write the AirVPN credentials (hidden prompt), then authenticate |
 | `eddie-rs login` | Authenticate and cache the manifest and the account keys |
 | `eddie-rs servers [--country <code>] [--search <text>] [--limit <n>] [--refresh]` | List AirVPN servers in a table, with filters |
-| `eddie-rs connect <server> [--key <name>] [--port <udp>] [--keep-lan] [--kill-switch]` | Connect to an AirVPN server through the root helper |
+| `eddie-rs connect [server\|cc] [--key <name>] [--port <udp>] [--keep-lan] [--kill-switch]` | Connect: fastest server overall, fastest in country `cc`, or a given server |
 | `eddie-rs connect --profile <file> [--keep-lan] [--kill-switch]` | Connect with a local WireGuard `.conf` profile |
 | `eddie-rs disconnect` | Remove the tunnel and restore DNS, routes and firewall |
 | `eddie-rs status` | Show the tunnel state without revealing keys |
 | `eddie-rs validate --profile <file>` | Validate a local `.conf` profile without connecting |
-| `eddie-rs completions <bash\|zsh\|fish>` | Generate a shell completion script |
+| `eddie-rs profiles` | List the account's WireGuard keys and the default marker |
+| `eddie-rs profiles default <name> \| --clear` | Set or clear the default WireGuard key |
+| `eddie-rs account` | Show account information (read-only, no secrets) |
+| `eddie-rs completions <bash\|zsh\|fish> [--install] [--user]` | Generate or install a shell completion script |
 
-Global options: `--socket <path>` (helper Unix socket, default `/run/eddie-rs/helper.sock`) and `--config <file>` (AirVPN configuration file, default `~/.config/eddie-rs/airvpn.toml`, `$XDG_CONFIG_HOME` respected).
+Global options: `--socket <path>` (helper Unix socket, default `/run/eddie-rs/helper.sock`), `--config <file>` (AirVPN configuration file, default `~/.config/eddie-rs/airvpn.toml`, `$XDG_CONFIG_HOME` respected), `-v`/`-vv`/`-vvv` (logging verbosity) and `--log-file <path>` (debug log file, mode `0600`).
 
 ### First-time setup: `init` and `login`
 
@@ -179,7 +188,9 @@ The output prints the WireGuard UDP ports, then a table (server, country, city, 
 ### Connecting: `connect`
 
 ```bash
-eddie-rs connect Aldebaran                         # generate the profile and connect via the helper
+eddie-rs connect                                   # fastest server overall (needs a default key)
+eddie-rs connect ch                                # fastest server in Switzerland
+eddie-rs connect Aldebaran                         # a specific server
 eddie-rs connect Aldebaran --key <key-name> --port 443   # choose the account key and UDP port
 eddie-rs connect Aldebaran --keep-lan              # keep directly-connected LAN subnets outside the tunnel
 eddie-rs connect Aldebaran --kill-switch           # enable the nftables Network Lock
@@ -188,9 +199,45 @@ eddie-rs status
 eddie-rs disconnect
 ```
 
-`connect` options: `--key <name>` (AirVPN key name; default: the `key` configuration setting, else `Default`, else the only available key; duplicated keys are refused), `--port <udp>` (default: first WireGuard mode of the manifest), `--keep-lan`, `--kill-switch`. `--profile` conflicts with the server name.
+`connect` options: `--key <name>` (AirVPN key name; default: the `key` configuration setting, else `Default`, else the only available key; duplicated keys are refused), `--port <udp>` (default: first WireGuard mode of the manifest), `--keep-lan`, `--kill-switch`. `--profile` conflicts with the server argument.
+
+**Automatic selection.** With no argument, or with a 2-letter country code, `connect` selects the server automatically among usable candidates (valid entry IPs, not flagged as closed). Selection ranks by **measured RTT**: the `ping` binary probes a shortlist of 12 servers concurrently, each probe bounded to a few seconds, without a shell and without root. If `ping` is unavailable or no probe answers, a **load heuristic** falls back (fewest current users, then highest AirVPN base score). The chosen server, country and selection reason are printed. Automatic selection requires a determined key: `--key`, the configured default (see below), or the account's only key. "Fastest" approximates "nearest": no geographic distance data is used, only network latency.
 
 Before connecting, the client checks that the cached keys belong to the configured account, that the manifest is fresh, and asks AirVPN for connection authorization (`act=connect`, **fail-closed**: unreadable credentials, network error or unexpected answer block the connection; only the explicit troubleshooting setting `skip_connect_check = true` overrides this).
+
+### Profiles and default key: `profiles`
+
+```bash
+eddie-rs profiles                     # list the account's WireGuard keys (name, default, IPs, DNS)
+eddie-rs profiles default Yoga        # use the "Yoga" key by default (persisted in airvpn.toml)
+eddie-rs profiles default --clear     # remove the default
+```
+
+The default key is stored as `key = "<name>"` in the configuration file (rewritten mode `0600`, other settings and comments preserved) and is used by every `connect` without `--key`. The name must match an existing key of the cached account node. The AirVPN API is **read-only**: keys cannot be created or renamed remotely; only the local default selection is modifiable.
+
+### Account information: `account`
+
+```bash
+eddie-rs account
+```
+
+Displays the login, subscription expiration, last authentication timestamp and the WireGuard keys table (addresses and DNS, default marker). **Private and preshared keys are never displayed.** Remote modification is not supported by the AirVPN API; use `profiles default` for the local default key.
+
+### Shell completions: `completions`
+
+```bash
+eddie-rs completions bash                 # print the script to stdout
+eddie-rs completions zsh --install        # install system-wide (re-runs through sudo if needed)
+eddie-rs completions fish --install --user   # install for the current user only, no root
+```
+
+Installation probes several standard target directories to handle distribution variants: bash (`/usr/share/bash-completion/completions`, `/etc/bash_completion.d`), zsh (`/usr/share/zsh/site-functions`, `/usr/local/share/zsh/site-functions`; user: `~/.zfunc` with an `fpath` note), fish (`/usr/share/fish/vendor_completions.d`, `/etc/fish/completions`; user: `~/.config/fish/completions`). User installation respects `XDG_DATA_HOME`/`XDG_CONFIG_HOME`.
+
+### Internationalization and logging
+
+All user-facing strings are **English in the source** and translated at runtime; a **French** catalog is included. The language is detected at startup from `EDDIE_RS_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANG` (values starting with `fr` select French, anything else English). See [docs/TRANSLATIONS.md](docs/TRANSLATIONS.md) to contribute another language.
+
+Logging helps debug future issues: `-v` (info), `-vv` (debug), `-vvv` (trace) on stderr, `--log-file <path>` writes debug-level events to a file created in mode `0600`; `RUST_LOG` overrides the directives. **Never** any credential, key, XML body or IPC payload is logged — only hosts, timings, counts and selection decisions.
 
 ### `--keep-lan` semantics
 
@@ -210,7 +257,7 @@ Only directly-connected (`scope link`) subnets are preserved: a LAN reachable th
 eddie-rs validate --profile ~/.config/eddie-rs.conf # validate a profile without connecting
 eddie-rs status                                     # state table
 eddie-rs disconnect
-eddie-rs completions bash | sudo tee /usr/share/bash-completion/completions/eddie-rs
+eddie-rs completions bash                           # generate a completion script
 ```
 
 `status` distinguishes four states: connected (recent handshake), interface present awaiting handshake, disconnected, and degraded (residual resources after a failed cleanup — re-run `disconnect`).
@@ -296,6 +343,10 @@ Residual risk assumed and documented in [SECURITY.md](SECURITY.md): AES-CBC with
 ## Security and limits
 
 See [SECURITY.md](SECURITY.md) (French version: [SECURITY.fr.md](SECURITY.fr.md)). Kernel, nftables and systemd-resolved behavior was validated in the provided E2E namespace **and on a real Fedora 45 VM** (full apply and cleanup of a dummy tunnel, default route preserved), and the AirVPN flow was validated against the **real service with a real account** (login, 252-server manifest, profile generation, WireGuard handshake, IPv4/IPv6 exits). Still to test in real conditions: the Network Lock (`--kill-switch`) on a real machine, NetworkManager and the hardened systemd service.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md): Podman-based build/test workflow, the CI checks that must stay green (`.github/workflows/ci.yml`), the i18n catalog rules and the non-negotiable security rules. The CI workflow and this documentation must be updated together with any evolution of the development process.
 
 ## License and attribution
 
