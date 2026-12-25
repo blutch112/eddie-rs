@@ -42,6 +42,14 @@ require "root-only startup" 'must be run as root' src/helper/server.rs
 # Executables must stay root-owned with approved ancestors.
 require "root-owned executable validation" 'metadata\.uid\(\) == 0' src/helper/system.rs
 require "ancestor validation" 'fn validate_root_ancestors' src/helper/system.rs
+# The capability set is pinned: any addition weakens the least-privilege
+# posture and must be reviewed. CAP_BPF and CAP_PERFMON are required by the
+# application split-tunneling feature (bpf(2) map/prog/attach and the
+# bpf_get_current_comm helper, kernel >= 5.8).
+require "helper capability set stays pinned" 'CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_BPF CAP_PERFMON' examples/eddie-rs-helper.service
+# The journaled state must survive a service restart, otherwise a restarted
+# helper can no longer disconnect a tunnel it did not start.
+require "runtime directory survives service restarts" 'RuntimeDirectoryPreserve=yes' examples/eddie-rs-helper.service
 
 echo "=== AirVPN trust model ==="
 # The bootstrap RSA key must stay pinned and rotations refused.
@@ -59,6 +67,16 @@ echo "=== Logging hygiene ==="
 forbid "no password in tracing statements" '(trace|debug|info|warn|error)!\(.*password' src/
 forbid "no private key in tracing statements" '(trace|debug|info|warn|error)!\(.*private_key' src/
 forbid "no preshared key in tracing statements" '(trace|debug|info|warn|error)!\(.*preshared' src/
+
+echo "=== Application split tunneling (eBPF) ==="
+# The socket-marking program is fixed hand-assembled bytecode: no
+# user-supplied instruction ever reaches the kernel. The only user input is
+# the comm name list, validated and capped helper-side. The app mark stays
+# distinct from the WireGuard mark.
+require "application list cap enforced helper-side" 'MAX_APPS' src/helper/ebpf.rs
+require "fixed hand-assembled program" 'fn build_program' src/helper/ebpf.rs
+require "app names validated helper-side" 'fn valid_app_name' src/profile.rs
+require "app mark distinct from wireguard mark" 'APP_FW_MARK' src/helper/ebpf.rs
 
 echo
 if [[ "${FAIL}" -eq 0 ]]; then

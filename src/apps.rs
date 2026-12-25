@@ -1,0 +1,378 @@
+//! Application inventory and selection for application-based split tunneling.
+//!
+//! Installed applications are discovered from the freedesktop `.desktop`
+//! files (XDG data directories). Each entry maps a display name to the
+//! binary basename, which is what the kernel `comm` of the process matches.
+//! The selection is persisted in `apps.toml` (mode 0600, atomic writes)
+//! next to the AirVPN configuration and sent to the root helper on
+//! `connect --apps`.
+//!
+//! Known limits (documented in README):
+//! - matching is by process name (comm, 15 characters), not by executable
+//!   path: two different binaries with the same name are indistinguishable;
+//! - wrapper launchers (`flatpak run ...`, `env ...`) resolve to the wrapper
+//!   binary, which may mark more processes than intended;
+//! - only sockets created after the selection is armed are marked, so an
+//!   already-running application must be restarted.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::error::{Error, Result};
+use crate::profile::comm_key;
+use crate::{tr, trf};
+
+/// One installed application: display name and binary basename (the comm
+/// the kernel matches against).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppEntry {
+    pub name: String,
+    pub binary: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectionFile {
+    #[serde(default)]
+    apps: Vec<String>,
+}
+
+/// Directories scanned for `.desktop` files, in increasing priority order
+/// (later directories override earlier ones for the same file name).
+fn scan_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("XDG_DATA_HOME") {
+        dirs.push(PathBuf::from(home).join("applications"));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".local/share/applications"));
+    }
+    let data_dirs = std::env::var_os("XDG_DATA_DIRS")
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+    for dir in data_dirs.split(':') {
+        if !dir.is_empty() {
+            dirs.push(PathBuf::from(dir).join("applications"));
+        }
+    }
+    dirs
+}
+
+/// Takes the next whitespace-separated token, honoring single and double
+/// quotes (freedesktop Exec quoting).
+fn take_exec_token(rest: &mut &str) -> Option<String> {
+    let s = rest.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    for quote in ['"', '\''] {
+        if let Some(stripped) = s.strip_prefix(quote) {
+            let end = stripped.find(quote)?;
+            *rest = &stripped[end + 1..];
+            return Some(stripped[..end].to_string());
+        }
+    }
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    *rest = &s[end..];
+    Some(s[..end].to_string())
+}
+
+/// Extracts the binary basename from an `Exec=` value: first token, with
+/// `env` wrappers and `VAR=value` assignments skipped, quotes removed and
+/// freedesktop field codes (`%f`, `%u`, ...) stripped.
+pub fn binary_from_exec(exec: &str) -> Option<String> {
+    let mut rest = exec;
+    let mut token = take_exec_token(&mut rest)?;
+    if token == "env" {
+        // Skip the env binary and any VAR=value assignments.
+        loop {
+            token = take_exec_token(&mut rest)?;
+            if !token.contains('=') || token.starts_with('%') {
+                break;
+            }
+        }
+    }
+    let token = token.split('%').next().unwrap_or(&token);
+    let base = token.rsplit('/').next().unwrap_or(token);
+    if base.is_empty() || base.starts_with('%') {
+        return None;
+    }
+    Some(base.to_string())
+}
+
+/// Parses one `.desktop` file content into an application entry.
+/// Returns `None` for files that are not displayable applications.
+pub fn parse_desktop(content: &str) -> Option<AppEntry> {
+    let mut in_entry = false;
+    let mut type_ok = false;
+    let mut name: Option<String> = None;
+    let mut exec: Option<String> = None;
+    let mut hidden = false;
+    let mut nodisplay = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "Type" => type_ok = value == "Application",
+            "Name" => name = Some(value.to_string()),
+            "Exec" => exec = Some(value.to_string()),
+            "Hidden" => hidden = value == "true",
+            "NoDisplay" => nodisplay = value == "true",
+            _ => {}
+        }
+    }
+    if !type_ok || hidden || nodisplay {
+        return None;
+    }
+    let binary = binary_from_exec(&exec?)?;
+    Some(AppEntry {
+        name: name?,
+        binary,
+    })
+}
+
+/// Scans the XDG application directories. Entries are deduplicated by
+/// binary name (first occurrence wins, user directories take precedence).
+pub fn scan_installed() -> Vec<AppEntry> {
+    let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_binaries: BTreeSet<String> = BTreeSet::new();
+    let mut entries = Vec::new();
+    // User directories first so they override system ones.
+    let mut dirs = scan_dirs();
+    dirs.reverse();
+    for dir in dirs {
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = read_dir
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "desktop"))
+            .collect();
+        files.sort();
+        for path in files {
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some(entry) = parse_desktop(&content) else {
+                continue;
+            };
+            if !seen_files.insert(path.clone()) || !seen_binaries.insert(entry.binary.clone()) {
+                continue;
+            }
+            entries.push(entry);
+        }
+    }
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    entries
+}
+
+/// Path of the selection file, next to the AirVPN configuration.
+pub fn selection_path(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("apps.toml")
+}
+
+/// Loads the persisted selection (binary names). A missing file is an empty
+/// selection; an unreadable one is an error.
+pub fn load_selection(path: &Path) -> Result<BTreeSet<String>> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let file: SelectionFile = toml::from_str(&content)
+        .map_err(|e| Error::Config(trf!("invalid application selection file: {0}", e)))?;
+    let mut set = BTreeSet::new();
+    for name in file.apps {
+        if !crate::profile::valid_app_name(&name) {
+            return Err(Error::Config(trf!(
+                "invalid application name '{0}' in {1}",
+                name,
+                path.display()
+            )));
+        }
+        set.insert(name);
+    }
+    Ok(set)
+}
+
+/// Persists the selection atomically, mode 0600.
+pub fn save_selection(path: &Path, selection: &BTreeSet<String>) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    let parent = path.parent().ok_or_else(|| {
+        Error::Config(tr!("selection file parent directory missing").into_owned())
+    })?;
+    fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    let mut content = String::from("# eddie-rs application split-tunnel selection\n");
+    content.push_str("# Binary names (process comm), one per line of the list.\n");
+    content.push_str("apps = [");
+    for (index, name) in selection.iter().enumerate() {
+        if index > 0 {
+            content.push_str(", ");
+        }
+        content.push_str(&format!("{:?}", name));
+    }
+    content.push_str("]\n");
+    file.write_all(content.as_bytes())?;
+    file.flush()?;
+    file.persist(path)
+        .map_err(|e| Error::Config(trf!("cannot persist {0}: {1}", path.display(), e.error)))?;
+    Ok(())
+}
+
+/// Interactive checkbox list. Requires a terminal on stdin; returns the
+/// updated selection (the caller persists it).
+pub fn run_interactive(
+    entries: &[AppEntry],
+    selected: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    if entries.is_empty() {
+        return Err(Error::Config(
+            tr!("no installed application found (.desktop files)").into_owned(),
+        ));
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(Error::Config(
+            tr!("interactive selection requires a terminal; use 'eddie-rs apps list', 'enable' and 'disable'").into_owned(),
+        ));
+    }
+    let mut selection = selected.clone();
+    let stdin = std::io::stdin();
+    loop {
+        println!(
+            "{}",
+            tr!("Applications (checked = traffic through the VPN):")
+        );
+        for (index, entry) in entries.iter().enumerate() {
+            let mark = if selection.contains(&entry.binary) {
+                "x"
+            } else {
+                " "
+            };
+            println!(
+                "  [{}] {:>3}. {} ({})",
+                mark,
+                index + 1,
+                entry.name,
+                entry.binary
+            );
+        }
+        println!(
+            "{}",
+            tr!("Commands: <number> toggle, t select all, n select none, q save and quit")
+        );
+        print!("> ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 {
+            break; // EOF: keep the current selection
+        }
+        let command = line.trim();
+        match command {
+            "q" | "" => break,
+            "t" => {
+                for entry in entries {
+                    selection.insert(entry.binary.clone());
+                }
+            }
+            "n" => selection.clear(),
+            _ => match command.parse::<usize>() {
+                Ok(number) if number >= 1 && number <= entries.len() => {
+                    let binary = &entries[number - 1].binary;
+                    if !selection.remove(binary) {
+                        selection.insert(binary.clone());
+                    }
+                }
+                _ => println!("{}", tr!("unknown command")),
+            },
+        }
+    }
+    Ok(selection)
+}
+
+/// The 16-byte comm map key for a binary name (shared with the helper).
+pub fn app_comm_key(binary: &str) -> [u8; crate::profile::COMM_LEN] {
+    comm_key(binary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_from_exec_handles_common_forms() {
+        assert_eq!(binary_from_exec("firefox %u").as_deref(), Some("firefox"));
+        assert_eq!(
+            binary_from_exec("/usr/bin/chromium --incognito").as_deref(),
+            Some("chromium")
+        );
+        assert_eq!(
+            binary_from_exec("env FOO=bar /opt/app/bin/myapp --flag").as_deref(),
+            Some("myapp")
+        );
+        assert_eq!(
+            binary_from_exec("\"/opt/My App/app\" %F").as_deref(),
+            Some("app")
+        );
+        assert_eq!(binary_from_exec("%f").as_deref(), None);
+        assert_eq!(binary_from_exec("").as_deref(), None);
+    }
+
+    #[test]
+    fn parse_desktop_filters_and_extracts() {
+        let content =
+            "[Desktop Entry]\nType=Application\nName=Firefox\nExec=firefox %u\nNoDisplay=false\n";
+        let entry = parse_desktop(content).expect("entry");
+        assert_eq!(entry.name, "Firefox");
+        assert_eq!(entry.binary, "firefox");
+
+        let hidden = "[Desktop Entry]\nType=Application\nName=X\nExec=x\nHidden=true\n";
+        assert!(parse_desktop(hidden).is_none());
+        let nodisplay = "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay=true\n";
+        assert!(parse_desktop(nodisplay).is_none());
+        let link = "[Desktop Entry]\nType=Link\nName=X\nExec=x\nURL=http://x\n";
+        assert!(parse_desktop(link).is_none());
+        // Keys outside [Desktop Entry] are ignored.
+        let other_section = "[Desktop Action new-window]\nName=New\nExec=firefox %u\n";
+        assert!(parse_desktop(other_section).is_none());
+    }
+
+    #[test]
+    fn selection_round_trip() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("apps.toml");
+        let mut selection = BTreeSet::new();
+        selection.insert("firefox".to_string());
+        selection.insert("chromium".to_string());
+        save_selection(&path, &selection).expect("save");
+        let loaded = load_selection(&path).expect("load");
+        assert_eq!(loaded, selection);
+        // Mode 0600.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Missing file is an empty selection.
+        assert!(load_selection(&directory.path().join("absent.toml"))
+            .expect("absent")
+            .is_empty());
+    }
+}

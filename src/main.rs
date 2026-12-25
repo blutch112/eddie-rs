@@ -62,8 +62,9 @@ fn run() -> Result<()> {
         Some(("connect", args)) => {
             let keep_lan = args.get_flag("keep-lan");
             let kill_switch = args.get_flag("kill-switch");
+            let apps = load_app_selection(&config_path, args.get_flag("apps"))?;
             if let Some(path) = args.get_one::<PathBuf>("profile") {
-                command_connect_profile(&client, path, keep_lan, kill_switch)
+                command_connect_profile(&client, path, keep_lan, kill_switch, apps)
             } else {
                 command_connect(
                     &config_path,
@@ -73,6 +74,7 @@ fn run() -> Result<()> {
                     args.get_one::<u16>("port").copied(),
                     keep_lan,
                     kill_switch,
+                    apps,
                 )
             }
         }
@@ -90,8 +92,31 @@ fn run() -> Result<()> {
         }
         Some(("profiles", args)) => command_profiles(&config_path, args),
         Some(("account", _)) => command_account(&config_path),
+        Some(("apps", args)) => command_apps(&config_path, args),
         _ => unreachable!("subcommand_required is set"),
     }
+}
+
+/// Loads the application selection for `connect --apps`. Without the flag,
+/// returns `None` (full tunnel) without touching the selection file.
+fn load_app_selection(config_path: &Option<PathBuf>, enabled: bool) -> Result<Option<Vec<String>>> {
+    if !enabled {
+        return Ok(None);
+    }
+    let config = load_config(config_path)?;
+    let config_dir = config
+        .credentials_file
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let path = eddie_rs::apps::selection_path(&config_dir.join("airvpn.toml"));
+    let selection = eddie_rs::apps::load_selection(&path)?;
+    if selection.is_empty() {
+        return Err(Error::Config(
+            tr!("no application selected; run 'eddie-rs apps' to choose applications").into_owned(),
+        ));
+    }
+    Ok(Some(selection.into_iter().collect()))
 }
 
 fn command_init(
@@ -513,6 +538,7 @@ fn command_connect(
     port: Option<u16>,
     keep_lan: bool,
     kill_switch: bool,
+    apps: Option<Vec<String>>,
 ) -> Result<()> {
     let ctx = load_connect_context(config_path)?;
 
@@ -579,7 +605,8 @@ fn command_connect(
     tracing::info!(server = %server_name, "profile generated, applying through helper");
 
     println!("{}", trf!("Generated profile: {0}", profile.summary()));
-    let message = helper.apply(profile, kill_switch, keep_lan)?;
+    let app_count = apps.as_ref().map(|list| list.len());
+    let message = helper.apply(profile, kill_switch, keep_lan, apps)?;
     println!("{}", eddie_rs::i18n::tr(&message));
     if keep_lan {
         println!(
@@ -591,6 +618,15 @@ fn command_connect(
         println!(
             "{}",
             tr!("Network Lock active: traffic outside the tunnel is blocked except loopback, endpoint and preserved LAN.")
+        );
+    }
+    if let Some(count) = app_count {
+        println!(
+            "{}",
+            trf!(
+                "Application split tunnel active: {0} selected application(s) use the VPN for their new connections (restart them if already running); all other traffic including DNS uses the direct connection.",
+                count
+            )
         );
     }
     Ok(())
@@ -601,9 +637,11 @@ fn command_connect_profile(
     path: &std::path::Path,
     keep_lan: bool,
     kill_switch: bool,
+    apps: Option<Vec<String>>,
 ) -> Result<()> {
     let profile = profile::read_file(path)?;
-    let message = helper.apply(profile, kill_switch, keep_lan)?;
+    let app_count = apps.as_ref().map(|list| list.len());
+    let message = helper.apply(profile, kill_switch, keep_lan, apps)?;
     println!("{}", eddie_rs::i18n::tr(&message));
     if keep_lan {
         println!(
@@ -615,6 +653,15 @@ fn command_connect_profile(
         println!(
             "{}",
             tr!("Network Lock active: traffic outside the tunnel is blocked except loopback, endpoint and preserved LAN.")
+        );
+    }
+    if let Some(count) = app_count {
+        println!(
+            "{}",
+            trf!(
+                "Application split tunnel active: {0} selected application(s) use the VPN for their new connections (restart them if already running); all other traffic including DNS uses the direct connection.",
+                count
+            )
         );
     }
     Ok(())
@@ -779,4 +826,117 @@ fn command_account(config_path: &Option<PathBuf>) -> Result<()> {
         tr!("The AirVPN API is read-only: account data cannot be modified remotely. Use 'eddie-rs profiles default <name>' to change the local default key.")
     );
     Ok(())
+}
+
+/// `eddie-rs apps` and its subcommands: inventory of installed applications
+/// and management of the VPN selection.
+fn command_apps(config_path: &Option<PathBuf>, args: &ArgMatches) -> Result<()> {
+    let config = load_config(config_path)?;
+    let config_dir = config
+        .credentials_file
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let path = eddie_rs::apps::selection_path(&config_dir.join("airvpn.toml"));
+    let entries = eddie_rs::apps::scan_installed();
+    let mut selection = eddie_rs::apps::load_selection(&path)?;
+
+    match args.subcommand() {
+        None => {
+            // Bare `eddie-rs apps`: interactive checkbox list.
+            selection = eddie_rs::apps::run_interactive(&entries, &selection)?;
+            eddie_rs::apps::save_selection(&path, &selection)?;
+            println!(
+                "{}",
+                trf!(
+                    "Selection saved to {0} ({1} application(s)).",
+                    path.display(),
+                    selection.len()
+                )
+            );
+        }
+        Some(("list", _)) => {
+            print_apps_table(&entries, &selection);
+        }
+        Some(("enable", sub)) => {
+            let names: Vec<String> = sub
+                .get_many::<String>("names")
+                .expect("required")
+                .cloned()
+                .collect();
+            let known: std::collections::BTreeSet<&str> =
+                entries.iter().map(|e| e.binary.as_str()).collect();
+            for name in &names {
+                if !eddie_rs::profile::valid_app_name(name) {
+                    return Err(Error::Config(trf!(
+                        "invalid application name '{0}': use letters, digits, '.', '_', '-' or '+'",
+                        name
+                    )));
+                }
+                if !known.contains(name.as_str()) {
+                    return Err(Error::Config(trf!(
+                        "unknown application '{0}'; list installed ones with 'eddie-rs apps list'",
+                        name
+                    )));
+                }
+                selection.insert(name.clone());
+            }
+            eddie_rs::apps::save_selection(&path, &selection)?;
+            println!(
+                "{}",
+                trf!("Selection saved ({0} application(s)).", selection.len())
+            );
+        }
+        Some(("disable", sub)) => {
+            let names: Vec<String> = sub
+                .get_many::<String>("names")
+                .expect("required")
+                .cloned()
+                .collect();
+            for name in &names {
+                selection.remove(name);
+            }
+            eddie_rs::apps::save_selection(&path, &selection)?;
+            println!(
+                "{}",
+                trf!("Selection saved ({0} application(s)).", selection.len())
+            );
+        }
+        Some(("clear", _)) => {
+            selection.clear();
+            eddie_rs::apps::save_selection(&path, &selection)?;
+            println!("{}", tr!("Application selection cleared."));
+        }
+        _ => unreachable!("unknown apps subcommand"),
+    }
+    Ok(())
+}
+
+fn print_apps_table(
+    entries: &[eddie_rs::apps::AppEntry],
+    selection: &std::collections::BTreeSet<String>,
+) {
+    let mut table = Table::new();
+    table.load_preset(UTF8_FULL).set_header(vec![
+        Cell::new(tr!("Application")),
+        Cell::new(tr!("Binary (process name)")),
+        Cell::new(tr!("VPN")),
+    ]);
+    for entry in entries {
+        let selected = selection.contains(&entry.binary);
+        table.add_row(vec![
+            Cell::new(&entry.name),
+            Cell::new(&entry.binary),
+            Cell::new(if selected {
+                tr!("yes").into_owned()
+            } else {
+                tr!("no").into_owned()
+            }),
+        ]);
+    }
+    println!("{table}");
+    println!(
+        "{}",
+        tr!("Use 'eddie-rs apps' for the interactive selection, 'eddie-rs apps enable <binary>' to select.")
+    );
 }

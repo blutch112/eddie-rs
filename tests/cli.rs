@@ -124,3 +124,116 @@ fn helper_rejects_insecure_configuration() {
         .failure()
         .stderr(predicate::str::contains("must not be writable"));
 }
+
+#[test]
+fn connect_apps_flag_is_validated_by_the_cli() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (content, _, _) = valid_profile();
+    let profile = write_profile(directory.path(), &content, 0o600);
+    let absent_socket = directory.path().join("absent.sock");
+
+    // --apps conflicts with --kill-switch and --keep-lan.
+    for conflicting in [
+        vec!["connect", "--apps", "--kill-switch"],
+        vec!["connect", "--apps", "--keep-lan"],
+    ] {
+        Command::cargo_bin("eddie-rs")
+            .expect("binary")
+            .args(conflicting)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("cannot be used with"));
+    }
+
+    // With an empty selection, --apps fails before reaching the helper.
+    let home = directory.path().join("home");
+    fs::create_dir_all(home.join(".config/eddie-rs")).expect("config dir");
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .arg("connect")
+        .arg("--profile")
+        .arg(&profile)
+        .arg("--apps")
+        .arg("--socket")
+        .arg(&absent_socket)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no application selected"));
+}
+
+#[test]
+fn apps_subcommand_lists_and_edits_the_selection() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let home = directory.path().join("home");
+    let apps_dir = home.join(".local/share/applications");
+    fs::create_dir_all(&apps_dir).expect("apps dir");
+    fs::write(
+        apps_dir.join("firefox.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Firefox\nExec=firefox %u\n",
+    )
+    .expect("desktop file");
+    fs::write(
+        apps_dir.join("hidden.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Hidden\nExec=hidden\nNoDisplay=true\n",
+    )
+    .expect("desktop file");
+
+    // `apps list` shows the installed application and not the hidden one.
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["apps", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Firefox"))
+        .stdout(predicate::str::contains("Hidden").not());
+
+    // `apps enable` persists the selection (mode 0600 file).
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["apps", "enable", "firefox"])
+        .assert()
+        .success();
+    let selection = home.join(".config/eddie-rs/apps.toml");
+    let content = fs::read_to_string(&selection).expect("selection file");
+    assert!(content.contains("firefox"));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        fs::metadata(&selection)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // Unknown application names are refused.
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["apps", "enable", "not-installed"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unknown application"));
+
+    // `apps disable` removes the selection.
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["apps", "disable", "firefox"])
+        .assert()
+        .success();
+    let content = fs::read_to_string(&selection).expect("selection file");
+    assert!(!content.contains("\"firefox\""));
+}

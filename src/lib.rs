@@ -1,4 +1,5 @@
 pub mod airvpn;
+pub mod apps;
 pub mod cli;
 pub mod client;
 pub mod completions;

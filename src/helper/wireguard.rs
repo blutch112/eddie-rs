@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ipnet::IpNet;
@@ -10,8 +11,9 @@ use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
+use crate::helper::ebpf::{BpfAttachment, BpfOps, SysBpf, APP_FW_MARK, MAX_APPS};
 use crate::helper::system::{current_uid, CommandOutput, CommandRunner, MemoryFile, Program};
-use crate::profile::{WireGuardProfile, ROUTE_TABLE, RULE_PRIORITY};
+use crate::profile::{comm_key, WireGuardProfile, COMM_LEN, ROUTE_TABLE, RULE_PRIORITY};
 use crate::INTERFACE_NAME;
 use crate::{tr, trf};
 
@@ -25,6 +27,12 @@ struct ActiveState {
     interface_created: bool,
     firewall: bool,
     dns: bool,
+    /// An eBPF application-marking program is attached to the root cgroup.
+    /// Cleanup detaches it through the descriptors kept in memory; after a
+    /// helper restart those are gone and the attachment stays (inert without
+    /// the fwmark rule, replaced on the next app-mode attach).
+    #[serde(default)]
+    ebpf: bool,
     routes: Vec<RouteState>,
     rules: Vec<RuleState>,
     degraded: bool,
@@ -53,6 +61,63 @@ struct LanRoute {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RuleState {
     ipv6: bool,
+    /// false: full-tunnel diversion (`not fwmark 0xca6c lookup <table>`);
+    /// true: application mode (`fwmark 0xca6d lookup <table>`), so cleanup
+    /// reconstructs the exact delete command.
+    #[serde(default)]
+    app_mark: bool,
+}
+
+/// Validated application split-tunneling selection. The client only states
+/// an intent (process names); the root helper re-validates every name before
+/// arming the eBPF marking program.
+struct ValidatedApps {
+    comms: Vec<[u8; COMM_LEN]>,
+}
+
+impl ValidatedApps {
+    fn new(apps: &Option<Vec<String>>, kill_switch: bool, keep_lan: bool) -> Result<Option<Self>> {
+        let Some(names) = apps else {
+            return Ok(None);
+        };
+        if kill_switch {
+            return Err(Error::Helper(
+                tr!("--apps cannot be combined with --kill-switch: the Network Lock would block the direct traffic of unselected applications").into_owned(),
+            ));
+        }
+        if keep_lan {
+            return Err(Error::Helper(
+                tr!("--apps cannot be combined with --keep-lan: unselected applications already use the direct connection").into_owned(),
+            ));
+        }
+        if names.is_empty() {
+            return Err(Error::Helper(
+                tr!("the application list is empty; select applications with 'eddie-rs apps'")
+                    .into_owned(),
+            ));
+        }
+        if names.len() > MAX_APPS {
+            return Err(Error::Helper(trf!(
+                "too many applications ({0} > {1})",
+                names.len(),
+                MAX_APPS
+            )));
+        }
+        let mut comms: Vec<[u8; COMM_LEN]> = Vec::new();
+        for name in names {
+            if !crate::profile::valid_app_name(name) {
+                return Err(Error::Helper(trf!(
+                    "invalid application name '{0}': use letters, digits, '.', '_', '-' or '+'",
+                    name
+                )));
+            }
+            let key = comm_key(name);
+            if !comms.contains(&key) {
+                comms.push(key);
+            }
+        }
+        Ok(Some(Self { comms }))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -66,15 +131,37 @@ pub struct StatusInfo {
 pub struct WireGuardManager<R> {
     runner: R,
     state_path: PathBuf,
+    bpf: Box<dyn BpfOps>,
+    /// Live eBPF attachment of the current app-mode session, if any. The
+    /// descriptors cannot be journaled to disk: after a helper restart the
+    /// attachment is gone from memory while the cgroup attachment persists
+    /// (inert without the fwmark rule, replaced on the next attach).
+    attachment: Mutex<Option<BpfAttachment>>,
 }
 
 impl<R: CommandRunner> WireGuardManager<R> {
     pub fn new(runner: R, state_path: PathBuf) -> Result<Self> {
-        Ok(Self { runner, state_path })
+        Ok(Self {
+            runner,
+            state_path,
+            bpf: Box::new(SysBpf),
+            attachment: Mutex::new(None),
+        })
+    }
+
+    /// Constructor with an explicit bpf backend (unit tests use a fake that
+    /// performs no syscall).
+    pub fn with_bpf(runner: R, state_path: PathBuf, bpf: Box<dyn BpfOps>) -> Result<Self> {
+        Ok(Self {
+            runner,
+            state_path,
+            bpf,
+            attachment: Mutex::new(None),
+        })
     }
 
     pub fn apply(&self, profile: &WireGuardProfile, kill_switch: bool) -> Result<String> {
-        self.apply_with_options(profile, kill_switch, false)
+        self.apply_with_options(profile, kill_switch, false, &None)
     }
 
     pub fn apply_with_options(
@@ -82,8 +169,10 @@ impl<R: CommandRunner> WireGuardManager<R> {
         profile: &WireGuardProfile,
         kill_switch: bool,
         keep_lan: bool,
+        apps: &Option<Vec<String>>,
     ) -> Result<String> {
         profile.validate()?;
+        let apps = ValidatedApps::new(apps, kill_switch, keep_lan)?;
         if self.read_state()?.is_some() {
             return Err(Error::Helper(
                 tr!("a tunnel is already registered; disconnect is required before any new application")
@@ -95,7 +184,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
         let mut state = ActiveState::default();
         self.write_state(Some(&state))?;
         let result = self
-            .apply_inner(profile, kill_switch, keep_lan, &mut state)
+            .apply_inner(profile, kill_switch, keep_lan, apps.as_ref(), &mut state)
             .and_then(|_| {
                 state.degraded = false;
                 self.write_state(Some(&state))
@@ -162,6 +251,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
             state.interface_created
                 || state.firewall
                 || state.dns
+                || state.ebpf
                 || !state.routes.is_empty()
                 || !state.rules.is_empty()
         });
@@ -226,6 +316,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
         profile: &WireGuardProfile,
         kill_switch: bool,
         keep_lan: bool,
+        apps: Option<&ValidatedApps>,
         state: &mut ActiveState,
     ) -> Result<()> {
         // Discovered by the root helper before any firewall or route change.
@@ -285,11 +376,37 @@ impl<R: CommandRunner> WireGuardManager<R> {
             Program::Ip,
             &strings(&["link", "set", "dev", INTERFACE_NAME, "up"]),
         )?;
-        self.configure_routes(profile, &lan_routes, state)?;
+        self.configure_routes(profile, &lan_routes, apps.is_some(), state)?;
         if keep_lan {
             self.configure_lan_routes(&lan_routes, state)?;
         }
-        self.configure_dns(profile, state)?;
+        if let Some(apps) = apps {
+            // Application mode: arm the eBPF marking program last, after the
+            // tunnel routes exist, so intermediate states fail closed towards
+            // the tunnel. DNS is deliberately left on the direct connection:
+            // the system resolver is not a selected application.
+            // The flag is journaled before the attach so a helper crash leaves
+            // a recorded state; a gracefully returned attach error means no
+            // program was attached (attach is the last fallible step), so the
+            // flag is cleared again to let the rollback skip the detach — a
+            // detach failure must never block the rest of the cleanup.
+            state.ebpf = true;
+            self.write_state(Some(state))?;
+            match self.bpf.attach_apps(&apps.comms) {
+                Ok(attachment) => {
+                    *self.attachment.lock().map_err(|_| {
+                        Error::Helper(tr!("application marking lock poisoned").into_owned())
+                    })? = Some(attachment);
+                }
+                Err(error) => {
+                    state.ebpf = false;
+                    self.write_state(Some(state))?;
+                    return Err(error);
+                }
+            }
+        } else {
+            self.configure_dns(profile, state)?;
+        }
         Ok(())
     }
 
@@ -297,6 +414,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
         &self,
         profile: &WireGuardProfile,
         lan_routes: &[LanRoute],
+        app_mark: bool,
         state: &mut ActiveState,
     ) -> Result<()> {
         for ipv6 in [false, true] {
@@ -306,9 +424,14 @@ impl<R: CommandRunner> WireGuardManager<R> {
                 .iter()
                 .any(|network| network.addr().is_ipv6() == ipv6);
             if needed {
-                state.rules.push(RuleState { ipv6 });
+                state.rules.push(RuleState { ipv6, app_mark });
                 self.write_state(Some(state))?;
-                self.run_checked(Program::Ip, &policy_rule_args(ipv6, "add"))?;
+                let args = if app_mark {
+                    app_rule_args(ipv6, "add")
+                } else {
+                    policy_rule_args(ipv6, "add")
+                };
+                self.run_checked(Program::Ip, &args)?;
             }
         }
 
@@ -480,11 +603,40 @@ impl<R: CommandRunner> WireGuardManager<R> {
             );
         }
         for rule in state.rules.iter().rev() {
-            self.cleanup_command(
-                Program::Ip,
-                policy_rule_args(rule.ipv6, "del"),
-                &mut first_error,
-            );
+            let args = if rule.app_mark {
+                app_rule_args(rule.ipv6, "del")
+            } else {
+                policy_rule_args(rule.ipv6, "del")
+            };
+            self.cleanup_command(Program::Ip, args, &mut first_error);
+        }
+
+        // Detach the application marking program. Done before the link
+        // removal so a failure keeps the fail-closed tunnel state. When the
+        // helper was restarted since the connect, the descriptors are gone
+        // from memory: the cgroup attachment then persists but is inert (no
+        // fwmark rule references the mark once the rules below are removed)
+        // and gets replaced on the next app-mode attach, so cleanup proceeds
+        // with a warning instead of blocking.
+        if first_error.is_none() && state.ebpf {
+            let attachment = self
+                .attachment
+                .lock()
+                .map_err(|_| Error::Helper(tr!("application marking lock poisoned").into_owned()))
+                .ok()
+                .and_then(|mut guard| guard.take());
+            match attachment {
+                Some(attachment) => {
+                    if let Err(error) = self.bpf.detach_apps(&attachment) {
+                        first_error = Some(error);
+                    }
+                }
+                None => {
+                    tracing::warn!(
+                        "application marking program could not be detached (helper was restarted); it is inert without the fwmark rule and will be replaced on the next app-mode connect"
+                    );
+                }
+            }
         }
 
         // As long as a critical step has failed, we keep the link and the Network Lock:
@@ -678,6 +830,27 @@ fn policy_rule_args(ipv6: bool, operation: &str) -> Vec<String> {
         "all",
         "fwmark",
         "0xca6c",
+        "lookup",
+        &ROUTE_TABLE.to_string(),
+    ]));
+    args
+}
+
+/// Application mode diversion: only traffic marked by the eBPF program
+/// (sockets of selected applications) is looked up in the tunnel table;
+/// everything else falls through to the main table (direct connection).
+fn app_rule_args(ipv6: bool, operation: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    if ipv6 {
+        args.push("-6".into());
+    }
+    args.extend(strings(&[
+        "rule",
+        operation,
+        "pref",
+        &RULE_PRIORITY.to_string(),
+        "fwmark",
+        &format!("{APP_FW_MARK:#x}"),
         "lookup",
         &ROUTE_TABLE.to_string(),
     ]));
@@ -1109,7 +1282,7 @@ mod tests {
         *manager.runner.lan_output.lock().expect("lan") = b"192.168.122.0/24 dev enp1s0 proto dhcp scope link src 192.168.122.6 metric 100\nfe80::/64 dev enp1s0 proto kernel metric 256 scope link\n".to_vec();
 
         manager
-            .apply_with_options(&valid_profile("0.0.0.0/0, ::/0"), false, true)
+            .apply_with_options(&valid_profile("0.0.0.0/0, ::/0"), false, true, &None)
             .expect("apply keep-lan");
         let calls = manager.runner.calls();
         assert!(calls.iter().any(|call| call.program == Program::Ip
@@ -1155,7 +1328,7 @@ mod tests {
         *manager.runner.lan_output.lock().expect("lan") =
             b"192.168.122.0/24 dev enp1s0 proto dhcp scope link src 192.168.122.6\n".to_vec();
         manager
-            .apply_with_options(&valid_profile("0.0.0.0/0"), true, true)
+            .apply_with_options(&valid_profile("0.0.0.0/0"), true, true, &None)
             .expect("apply keep-lan + kill-switch");
         let calls = manager.runner.calls();
         let firewall = calls
@@ -1174,7 +1347,12 @@ mod tests {
         *manager.runner.lan_output.lock().expect("lan") =
             b"198.51.100.0/24 dev lo proto kernel scope link src 198.51.100.1\n".to_vec();
         manager
-            .apply_with_options(&valid_profile("0.0.0.0/0, 198.51.100.0/24"), false, true)
+            .apply_with_options(
+                &valid_profile("0.0.0.0/0, 198.51.100.0/24"),
+                false,
+                true,
+                &None,
+            )
             .expect("apply keep-lan with identical prefix");
         let calls = manager.runner.calls();
         // No tunnel route for the exact LAN prefix, only the LAN route.
@@ -1230,5 +1408,194 @@ mod tests {
             .calls()
             .iter()
             .any(|call| call.args.contains(&"main".into())));
+    }
+
+    /// Fake bpf backend: records calls, performs no syscall.
+    #[derive(Default)]
+    struct FakeBpf {
+        attached: Mutex<Vec<Vec<[u8; COMM_LEN]>>>,
+        detaches: Mutex<usize>,
+        fail_attach: Mutex<bool>,
+    }
+
+    impl BpfOps for FakeBpf {
+        fn attach_apps(&self, comms: &[[u8; COMM_LEN]]) -> Result<BpfAttachment> {
+            if *self.fail_attach.lock().expect("fail_attach") {
+                return Err(Error::Helper("bpf unavailable".into()));
+            }
+            self.attached.lock().expect("attached").push(comms.to_vec());
+            Ok(BpfAttachment::fake())
+        }
+
+        fn detach_apps(&self, _attachment: &BpfAttachment) -> Result<()> {
+            *self.detaches.lock().expect("detaches") += 1;
+            Ok(())
+        }
+    }
+
+    fn manager_with_bpf(
+        runner: FakeRunner,
+    ) -> (
+        tempfile::TempDir,
+        WireGuardManager<FakeRunner>,
+        std::sync::Arc<FakeBpf>,
+    ) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let bpf = std::sync::Arc::new(FakeBpf::default());
+        let manager = WireGuardManager::with_bpf(
+            runner,
+            directory.path().join("state.json"),
+            Box::new(FakeBpfHandle(bpf.clone())),
+        )
+        .expect("manager");
+        (directory, manager, bpf)
+    }
+
+    /// Shareable handle so tests can inspect the fake after moving it into
+    /// the manager.
+    struct FakeBpfHandle(std::sync::Arc<FakeBpf>);
+
+    impl BpfOps for FakeBpfHandle {
+        fn attach_apps(&self, comms: &[[u8; COMM_LEN]]) -> Result<BpfAttachment> {
+            self.0.attach_apps(comms)
+        }
+
+        fn detach_apps(&self, attachment: &BpfAttachment) -> Result<()> {
+            self.0.detach_apps(attachment)
+        }
+    }
+
+    fn rule_adds(calls: &[Call]) -> Vec<&Call> {
+        calls
+            .iter()
+            .filter(|call| {
+                call.program == Program::Ip
+                    && call.args.contains(&"rule".into())
+                    && call.args.contains(&"add".into())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn app_mode_uses_fwmark_diversion_skips_dns_and_arms_ebpf() {
+        let (directory, manager, bpf) = manager_with_bpf(FakeRunner::default());
+        let apps = Some(vec!["firefox".to_string(), "chromium".to_string()]);
+        manager
+            .apply_with_options(&valid_profile("0.0.0.0/0, ::/0"), false, false, &apps)
+            .expect("apply app mode");
+        let calls = manager.runner.calls();
+
+        // Diversion rule matches the application mark, not the full-tunnel
+        // "not fwmark 0xca6c" shape.
+        let rules = rule_adds(&calls);
+        assert!(!rules.is_empty());
+        for rule in &rules {
+            assert!(rule.args.contains(&"fwmark".into()));
+            assert!(rule.args.contains(&format!("{APP_FW_MARK:#x}")));
+            assert!(!rule.args.contains(&"not".into()));
+        }
+        // Full-tunnel routes still land in the dedicated table.
+        assert!(calls.iter().any(|call| {
+            call.program == Program::Ip
+                && call.args.contains(&"route".into())
+                && call.args.contains(&"0.0.0.0/0".into())
+                && call.args.contains(&ROUTE_TABLE.to_string())
+        }));
+        // DNS is left on the direct connection.
+        assert!(!calls.iter().any(|call| call.program == Program::Resolvectl));
+        // The eBPF program was armed with the truncated comm keys.
+        let attached = bpf.attached.lock().expect("attached");
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].len(), 2);
+        assert_eq!(&attached[0][0][..7], b"firefox");
+        assert_eq!(&attached[0][1][..8], b"chromium");
+        // State records the eBPF attachment for cleanup.
+        let state = std::fs::read_to_string(directory.path().join("state.json")).expect("state");
+        assert!(state.contains("\"ebpf\":true"));
+
+        // Disconnect detaches the program and deletes the app-shaped rule.
+        manager.remove().expect("remove");
+        assert!(*bpf.detaches.lock().expect("detaches") >= 1);
+        let calls = manager.runner.calls();
+        assert!(calls.iter().any(|call| {
+            call.args.contains(&"rule".into())
+                && call.args.contains(&"del".into())
+                && call.args.contains(&format!("{APP_FW_MARK:#x}"))
+        }));
+    }
+
+    #[test]
+    fn app_mode_refuses_kill_switch_keep_lan_and_bad_lists_before_any_call() {
+        let (_directory, manager, bpf) = manager_with_bpf(FakeRunner::default());
+        let profile = valid_profile("0.0.0.0/0");
+        let apps = Some(vec!["firefox".to_string()]);
+        assert!(manager
+            .apply_with_options(&profile, true, false, &apps)
+            .is_err());
+        assert!(manager
+            .apply_with_options(&profile, false, true, &apps)
+            .is_err());
+        let empty = Some(vec![]);
+        assert!(manager
+            .apply_with_options(&profile, false, false, &empty)
+            .is_err());
+        let invalid = Some(vec!["fire fox".to_string()]);
+        assert!(manager
+            .apply_with_options(&profile, false, false, &invalid)
+            .is_err());
+        let too_many = Some(
+            (0..MAX_APPS + 1)
+                .map(|i| format!("app{i}"))
+                .collect::<Vec<_>>(),
+        );
+        assert!(manager
+            .apply_with_options(&profile, false, false, &too_many)
+            .is_err());
+        // Refusals happen before preflight: no system call, no bpf attach.
+        assert!(manager.runner.calls().is_empty());
+        assert!(bpf.attached.lock().expect("attached").is_empty());
+    }
+
+    #[test]
+    fn app_mode_attach_failure_rolls_back_without_detaching() {
+        let (directory, manager, bpf) = manager_with_bpf(FakeRunner::default());
+        *bpf.fail_attach.lock().expect("fail_attach") = true;
+        let apps = Some(vec!["firefox".to_string()]);
+        let error = manager
+            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps)
+            .expect_err("an attach failure must abort the apply");
+        let message = error.to_string();
+        assert!(
+            !message.contains("incomplete rollback"),
+            "rollback should have been complete: {message}"
+        );
+        // No program was attached: the rollback must not attempt a detach,
+        // which could fail in restricted environments and block the cleanup.
+        assert_eq!(*bpf.detaches.lock().expect("detaches"), 0);
+        // The diversion rule is rolled back.
+        let calls = manager.runner.calls();
+        assert!(calls.iter().any(|call| {
+            call.args.contains(&"rule".into())
+                && call.args.contains(&"del".into())
+                && call.args.contains(&format!("{APP_FW_MARK:#x}"))
+        }));
+        // The journaled state is cleared so a later connect is possible.
+        assert!(!directory.path().join("state.json").exists());
+    }
+
+    #[test]
+    fn app_mode_truncates_long_names_to_the_comm_limit() {
+        let (_directory, manager, bpf) = manager_with_bpf(FakeRunner::default());
+        let long_name = "a-very-long-application-name".to_string(); // > 15 chars
+        let apps = Some(vec![long_name]);
+        manager
+            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps)
+            .expect("apply");
+        let attached = bpf.attached.lock().expect("attached");
+        assert_eq!(attached.len(), 1);
+        let key = &attached[0][0];
+        // 15 usable characters, NUL-padded.
+        assert_eq!(&key[..15], b"a-very-long-app");
+        assert_eq!(key[15], 0);
     }
 }

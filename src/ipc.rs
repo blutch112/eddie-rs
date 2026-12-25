@@ -13,10 +13,19 @@ use crate::MAX_IPC_MESSAGE_BYTES;
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Apply {
-        profile: WireGuardProfile,
+        // Boxed to keep the enum variants size-comparable (clippy
+        // large_enum_variant); serde transparently handles the box.
+        profile: Box<WireGuardProfile>,
         kill_switch: bool,
         #[serde(default)]
         keep_lan: bool,
+        /// Application split tunneling: `None` is a full tunnel, `Some(list)`
+        /// routes only the sockets of the listed process names (comm) through
+        /// the tunnel. The root helper re-validates every name (charset,
+        /// comm-length truncation, deduplication, cap) before arming the
+        /// eBPF marking program.
+        #[serde(default)]
+        apps: Option<Vec<String>>,
     },
     Remove,
     Status,

@@ -18,6 +18,7 @@ cleanup() {
     if [[ -n "${RESOLVED_PID}" ]]; then kill "${RESOLVED_PID}" 2>/dev/null; fi
     if [[ -n "${DBUS_PID}" ]]; then kill "${DBUS_PID}" 2>/dev/null; fi
     rm -f /tmp/eddie-rs-e2e.conf
+    rm -rf /tmp/eddie-rs-e2e-client
     ip route del 198.51.100.0/24 dev lo >/dev/null 2>&1
 }
 trap cleanup EXIT
@@ -153,5 +154,36 @@ if ip route show table 51820 198.51.100.0/24 | grep -q .; then
     fail_with_logs
 fi
 ip route del 198.51.100.0/24 dev lo
+
+# --- app-mode scenario: bpf(2) is refused in this rootless container, so
+# connect --apps must fail closed and roll back every resource it created ---
+mkdir -p /tmp/eddie-rs-e2e-client
+printf 'apps = ["vpnapp"]\n' >/tmp/eddie-rs-e2e-client/apps.toml
+if ./target/debug/eddie-rs --config /tmp/eddie-rs-e2e-client/airvpn.toml --socket "${SOCKET}" \
+    connect --profile /tmp/eddie-rs-e2e.conf --apps; then
+    echo "app-mode connect unexpectedly succeeded while bpf is unavailable" >&2
+    fail_with_logs
+fi
+if ip link show dev eddie-rs0 >/dev/null 2>&1; then
+    echo "Interface still exists after failed app-mode connect" >&2
+    fail_with_logs
+fi
+if ip rule show pref 32764 | grep -q .; then
+    echo "Policy routing rule still exists after failed app-mode connect" >&2
+    fail_with_logs
+fi
+if [[ -e /run/eddie-rs/state.json ]]; then
+    echo "Root state still exists after failed app-mode connect" >&2
+    fail_with_logs
+fi
+# An empty selection is refused client-side before anything reaches the helper.
+printf 'apps = []\n' >/tmp/eddie-rs-e2e-client/apps.toml
+if ./target/debug/eddie-rs --config /tmp/eddie-rs-e2e-client/airvpn.toml --socket "${SOCKET}" \
+    connect --profile /tmp/eddie-rs-e2e.conf --apps 2>/tmp/eddie-rs-e2e-empty.err; then
+    echo "app-mode connect unexpectedly succeeded with an empty selection" >&2
+    fail_with_logs
+fi
+grep -q "no application selected" /tmp/eddie-rs-e2e-empty.err || fail_with_logs
+rm -f /tmp/eddie-rs-e2e-empty.err
 
 echo "E2E WireGuard/helper/DNS/nftables : OK"

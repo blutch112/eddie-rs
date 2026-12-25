@@ -85,6 +85,7 @@ _arguments "${_arguments_options[@]}" : \
 '--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
 '--keep-lan[Keep directly connected LAN subnets outside the tunnel (discovered by the root helper)]' \
 '--kill-switch[Enable the nftables Network Lock (block any traffic outside the tunnel)]' \
+'(--kill-switch --keep-lan)--apps[Application split tunnel\: only the applications selected with '\''eddie-rs apps'\'' use the VPN (their new connections); all other traffic including DNS stays direct]' \
 '*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
 '*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
 '-h[Print help]' \
@@ -198,6 +199,111 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
+(apps)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_eddie-rs__subcmd__apps_commands" \
+"*::: :->apps" \
+&& ret=0
+
+    case $state in
+    (apps)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:eddie-rs-apps-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(enable)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::names -- Application binary names, as shown by '\''eddie-rs apps list'\'':_default' \
+&& ret=0
+;;
+(disable)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::names -- Application binary names, as shown by '\''eddie-rs apps list'\'':_default' \
+&& ret=0
+;;
+(clear)
+_arguments "${_arguments_options[@]}" : \
+'--socket=[Unix socket of the root helper]: :_files' \
+'--config=[AirVPN configuration file (default\: ~/.config/eddie-rs/airvpn.toml)]: :_files' \
+'--log-file=[Write debug logs to this file (mode 0600)]: :_files' \
+'*-v[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'*--verbose[Logging verbosity (-v\: info, -vv\: debug, -vvv\: trace)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_eddie-rs__subcmd__apps__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:eddie-rs-apps-help-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(enable)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(disable)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(clear)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_eddie-rs__subcmd__help_commands" \
@@ -262,6 +368,38 @@ esac
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(apps)
+_arguments "${_arguments_options[@]}" : \
+":: :_eddie-rs__subcmd__help__subcmd__apps_commands" \
+"*::: :->apps" \
+&& ret=0
+
+    case $state in
+    (apps)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:eddie-rs-help-apps-command-$line[1]:"
+        case $line[1] in
+            (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(enable)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(disable)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(clear)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -287,6 +425,7 @@ _eddie-rs_commands() {
 'validate:Validate a local WireGuard .conf profile without connecting' \
 'profiles:List AirVPN WireGuard keys and manage the default key' \
 'account:Show AirVPN account information (read-only)' \
+'apps:List installed applications and select which ones use the VPN (interactive checkboxes)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'eddie-rs commands' commands "$@"
@@ -295,6 +434,73 @@ _eddie-rs_commands() {
 _eddie-rs__subcmd__account_commands() {
     local commands; commands=()
     _describe -t commands 'eddie-rs account commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__apps_commands] )) ||
+_eddie-rs__subcmd__apps_commands() {
+    local commands; commands=(
+'list:Print the application list with the current VPN selection' \
+'enable:Select applications (binary names) to route through the VPN' \
+'disable:Remove applications from the VPN selection' \
+'clear:Empty the VPN application selection' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'eddie-rs apps commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__apps__subcmd__clear_commands] )) ||
+_eddie-rs__subcmd__apps__subcmd__clear_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs apps clear commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__apps__subcmd__disable_commands] )) ||
+_eddie-rs__subcmd__apps__subcmd__disable_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs apps disable commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__apps__subcmd__enable_commands] )) ||
+_eddie-rs__subcmd__apps__subcmd__enable_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs apps enable commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__apps__subcmd__help_commands] )) ||
+_eddie-rs__subcmd__apps__subcmd__help_commands() {
+    local commands; commands=(
+'list:Print the application list with the current VPN selection' \
+'enable:Select applications (binary names) to route through the VPN' \
+'disable:Remove applications from the VPN selection' \
+'clear:Empty the VPN application selection' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'eddie-rs apps help commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__apps__subcmd__help__subcmd__clear_commands] )) ||
+_eddie-rs__subcmd__apps__subcmd__help__subcmd__clear_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs apps help clear commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__apps__subcmd__help__subcmd__disable_commands] )) ||
+_eddie-rs__subcmd__apps__subcmd__help__subcmd__disable_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs apps help disable commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__apps__subcmd__help__subcmd__enable_commands] )) ||
+_eddie-rs__subcmd__apps__subcmd__help__subcmd__enable_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs apps help enable commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__apps__subcmd__help__subcmd__help_commands] )) ||
+_eddie-rs__subcmd__apps__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs apps help help commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__apps__subcmd__help__subcmd__list_commands] )) ||
+_eddie-rs__subcmd__apps__subcmd__help__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs apps help list commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__apps__subcmd__list_commands] )) ||
+_eddie-rs__subcmd__apps__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs apps list commands' commands "$@"
 }
 (( $+functions[_eddie-rs__subcmd__connect_commands] )) ||
 _eddie-rs__subcmd__connect_commands() {
@@ -318,6 +524,7 @@ _eddie-rs__subcmd__help_commands() {
 'validate:Validate a local WireGuard .conf profile without connecting' \
 'profiles:List AirVPN WireGuard keys and manage the default key' \
 'account:Show AirVPN account information (read-only)' \
+'apps:List installed applications and select which ones use the VPN (interactive checkboxes)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'eddie-rs help commands' commands "$@"
@@ -326,6 +533,36 @@ _eddie-rs__subcmd__help_commands() {
 _eddie-rs__subcmd__help__subcmd__account_commands() {
     local commands; commands=()
     _describe -t commands 'eddie-rs help account commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__apps_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__apps_commands() {
+    local commands; commands=(
+'list:Print the application list with the current VPN selection' \
+'enable:Select applications (binary names) to route through the VPN' \
+'disable:Remove applications from the VPN selection' \
+'clear:Empty the VPN application selection' \
+    )
+    _describe -t commands 'eddie-rs help apps commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__apps__subcmd__clear_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__apps__subcmd__clear_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs help apps clear commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__apps__subcmd__disable_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__apps__subcmd__disable_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs help apps disable commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__apps__subcmd__enable_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__apps__subcmd__enable_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs help apps enable commands' commands "$@"
+}
+(( $+functions[_eddie-rs__subcmd__help__subcmd__apps__subcmd__list_commands] )) ||
+_eddie-rs__subcmd__help__subcmd__apps__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'eddie-rs help apps list commands' commands "$@"
 }
 (( $+functions[_eddie-rs__subcmd__help__subcmd__connect_commands] )) ||
 _eddie-rs__subcmd__help__subcmd__connect_commands() {

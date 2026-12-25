@@ -39,6 +39,7 @@ complete -c eddie-rs -n "__fish_eddie_rs_needs_command" -f -a "status" -d 'Show 
 complete -c eddie-rs -n "__fish_eddie_rs_needs_command" -f -a "validate" -d 'Validate a local WireGuard .conf profile without connecting'
 complete -c eddie-rs -n "__fish_eddie_rs_needs_command" -f -a "profiles" -d 'List AirVPN WireGuard keys and manage the default key'
 complete -c eddie-rs -n "__fish_eddie_rs_needs_command" -f -a "account" -d 'Show AirVPN account information (read-only)'
+complete -c eddie-rs -n "__fish_eddie_rs_needs_command" -f -a "apps" -d 'List installed applications and select which ones use the VPN (interactive checkboxes)'
 complete -c eddie-rs -n "__fish_eddie_rs_needs_command" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand init" -l login -d 'AirVPN login (otherwise asked interactively)' -r
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand init" -l socket -d 'Unix socket of the root helper' -r -F
@@ -71,6 +72,7 @@ complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -l config -d 
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -l log-file -d 'Write debug logs to this file (mode 0600)' -r -F
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -l keep-lan -d 'Keep directly connected LAN subnets outside the tunnel (discovered by the root helper)'
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -l kill-switch -d 'Enable the nftables Network Lock (block any traffic outside the tunnel)'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -l apps -d 'Application split tunnel: only the applications selected with \'eddie-rs apps\' use the VPN (their new connections); all other traffic including DNS stays direct'
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -s v -l verbose -d 'Logging verbosity (-v: info, -vv: debug, -vvv: trace)'
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand connect" -s h -l help -d 'Print help'
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand disconnect" -l socket -d 'Unix socket of the root helper' -r -F
@@ -109,14 +111,54 @@ complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand account" -l config -d 
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand account" -l log-file -d 'Write debug logs to this file (mode 0600)' -r -F
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand account" -s v -l verbose -d 'Logging verbosity (-v: info, -vv: debug, -vvv: trace)'
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand account" -s h -l help -d 'Print help'
-complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account help" -f -a "init" -d 'Configure AirVPN credentials (hidden prompt) then authenticate'
-complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account help" -f -a "login" -d 'Authenticate with AirVPN and cache the manifest and keys'
-complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account help" -f -a "servers" -d 'List AirVPN servers in a table, with filters'
-complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account help" -f -a "connect" -d 'Establish the tunnel through the root helper: fastest server, given server or local profile'
-complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account help" -f -a "disconnect" -d 'Remove the tunnel and restore DNS, routes and firewall'
-complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account help" -f -a "status" -d 'Show the tunnel state without revealing keys'
-complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account help" -f -a "validate" -d 'Validate a local WireGuard .conf profile without connecting'
-complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account help" -f -a "profiles" -d 'List AirVPN WireGuard keys and manage the default key'
-complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account help" -f -a "account" -d 'Show AirVPN account information (read-only)'
-complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and not __fish_seen_subcommand_from list enable disable clear help" -l socket -d 'Unix socket of the root helper' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and not __fish_seen_subcommand_from list enable disable clear help" -l config -d 'AirVPN configuration file (default: ~/.config/eddie-rs/airvpn.toml)' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and not __fish_seen_subcommand_from list enable disable clear help" -l log-file -d 'Write debug logs to this file (mode 0600)' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and not __fish_seen_subcommand_from list enable disable clear help" -s v -l verbose -d 'Logging verbosity (-v: info, -vv: debug, -vvv: trace)'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and not __fish_seen_subcommand_from list enable disable clear help" -s h -l help -d 'Print help'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and not __fish_seen_subcommand_from list enable disable clear help" -f -a "list" -d 'Print the application list with the current VPN selection'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and not __fish_seen_subcommand_from list enable disable clear help" -f -a "enable" -d 'Select applications (binary names) to route through the VPN'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and not __fish_seen_subcommand_from list enable disable clear help" -f -a "disable" -d 'Remove applications from the VPN selection'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and not __fish_seen_subcommand_from list enable disable clear help" -f -a "clear" -d 'Empty the VPN application selection'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and not __fish_seen_subcommand_from list enable disable clear help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from list" -l socket -d 'Unix socket of the root helper' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from list" -l config -d 'AirVPN configuration file (default: ~/.config/eddie-rs/airvpn.toml)' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from list" -l log-file -d 'Write debug logs to this file (mode 0600)' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from list" -s v -l verbose -d 'Logging verbosity (-v: info, -vv: debug, -vvv: trace)'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from list" -s h -l help -d 'Print help'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from enable" -l socket -d 'Unix socket of the root helper' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from enable" -l config -d 'AirVPN configuration file (default: ~/.config/eddie-rs/airvpn.toml)' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from enable" -l log-file -d 'Write debug logs to this file (mode 0600)' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from enable" -s v -l verbose -d 'Logging verbosity (-v: info, -vv: debug, -vvv: trace)'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from enable" -s h -l help -d 'Print help'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from disable" -l socket -d 'Unix socket of the root helper' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from disable" -l config -d 'AirVPN configuration file (default: ~/.config/eddie-rs/airvpn.toml)' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from disable" -l log-file -d 'Write debug logs to this file (mode 0600)' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from disable" -s v -l verbose -d 'Logging verbosity (-v: info, -vv: debug, -vvv: trace)'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from disable" -s h -l help -d 'Print help'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from clear" -l socket -d 'Unix socket of the root helper' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from clear" -l config -d 'AirVPN configuration file (default: ~/.config/eddie-rs/airvpn.toml)' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from clear" -l log-file -d 'Write debug logs to this file (mode 0600)' -r -F
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from clear" -s v -l verbose -d 'Logging verbosity (-v: info, -vv: debug, -vvv: trace)'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from clear" -s h -l help -d 'Print help'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from help" -f -a "list" -d 'Print the application list with the current VPN selection'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from help" -f -a "enable" -d 'Select applications (binary names) to route through the VPN'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from help" -f -a "disable" -d 'Remove applications from the VPN selection'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from help" -f -a "clear" -d 'Empty the VPN application selection'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand apps; and __fish_seen_subcommand_from help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account apps help" -f -a "init" -d 'Configure AirVPN credentials (hidden prompt) then authenticate'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account apps help" -f -a "login" -d 'Authenticate with AirVPN and cache the manifest and keys'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account apps help" -f -a "servers" -d 'List AirVPN servers in a table, with filters'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account apps help" -f -a "connect" -d 'Establish the tunnel through the root helper: fastest server, given server or local profile'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account apps help" -f -a "disconnect" -d 'Remove the tunnel and restore DNS, routes and firewall'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account apps help" -f -a "status" -d 'Show the tunnel state without revealing keys'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account apps help" -f -a "validate" -d 'Validate a local WireGuard .conf profile without connecting'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account apps help" -f -a "profiles" -d 'List AirVPN WireGuard keys and manage the default key'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account apps help" -f -a "account" -d 'Show AirVPN account information (read-only)'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account apps help" -f -a "apps" -d 'List installed applications and select which ones use the VPN (interactive checkboxes)'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and not __fish_seen_subcommand_from init login servers connect disconnect status validate profiles account apps help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
 complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and __fish_seen_subcommand_from profiles" -f -a "default" -d 'Set the default WireGuard key used by \'eddie-rs connect\''
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and __fish_seen_subcommand_from apps" -f -a "list" -d 'Print the application list with the current VPN selection'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and __fish_seen_subcommand_from apps" -f -a "enable" -d 'Select applications (binary names) to route through the VPN'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and __fish_seen_subcommand_from apps" -f -a "disable" -d 'Remove applications from the VPN selection'
+complete -c eddie-rs -n "__fish_eddie_rs_using_subcommand help; and __fish_seen_subcommand_from apps" -f -a "clear" -d 'Empty the VPN application selection'

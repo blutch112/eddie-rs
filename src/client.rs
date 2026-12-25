@@ -32,11 +32,13 @@ impl Client {
         profile: WireGuardProfile,
         kill_switch: bool,
         keep_lan: bool,
+        apps: Option<Vec<String>>,
     ) -> Result<String> {
         match self.send(Request::Apply {
-            profile,
+            profile: Box::new(profile),
             kill_switch,
             keep_lan,
+            apps,
         })? {
             Response::Ok { message } => Ok(message),
             Response::Error { message, .. } => Err(Error::Helper(message)),

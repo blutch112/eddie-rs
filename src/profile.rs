@@ -19,6 +19,31 @@ use crate::{tr, trf};
 pub const WG_FW_MARK: u32 = 51_820;
 pub const ROUTE_TABLE: u32 = 51_820;
 pub const RULE_PRIORITY: u32 = 32_764;
+/// Length of a kernel comm (including the terminating NUL): process names
+/// are matched on at most 15 characters.
+pub const COMM_LEN: usize = 16;
+
+/// Builds the 16-byte map key for a process name: truncated to the kernel
+/// comm limit (15 usable characters) and NUL-padded. Both the client (which
+/// stores selections) and the root helper (which populates the eBPF map) use
+/// this so a stored name always matches the kernel comm of the process.
+pub fn comm_key(name: &str) -> [u8; COMM_LEN] {
+    let mut key = [0u8; COMM_LEN];
+    let bytes = name.as_bytes();
+    let len = bytes.len().min(COMM_LEN - 1);
+    key[..len].copy_from_slice(&bytes[..len]);
+    key
+}
+
+/// Validates an application (process) name for the split-tunnel selection:
+/// ASCII alphanumerics plus '.', '_', '-' and '+', non-empty. The root
+/// helper re-checks this authoritatively on every apply.
+pub fn valid_app_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct WireGuardProfile {
