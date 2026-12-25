@@ -12,7 +12,7 @@ Why more secure than Eddie:
 - WireGuard keys reach the kernel through a **sealed `memfd`** — no key file ever touches the disk;
 - **bounded responses and XML** (4 MiB, 200,000 nodes, 64 depth levels, no DTD) and strictly validated profiles;
 - credentials, cache and configuration protected (`0600`, `O_NOFOLLOW`, atomic writes, zeroized secrets);
-- an optional **nftables Network Lock** (`--kill-switch`), and `--keep-lan` whose LAN discovery happens **helper-side only**.
+- an optional **nftables Network Lock** (`--kill-switch`), `--keep-lan` whose LAN discovery happens **helper-side only**, and **split tunneling** (`--only` / `--except`) whose prefixes are re-validated by the root helper.
 
 Why faster than Eddie:
 
@@ -20,7 +20,7 @@ Why faster than Eddie:
 - **automatic fastest-server selection**: `eddie-rs connect` (or `eddie-rs connect ch` for a country) ranks usable servers by measured RTT with bounded concurrent probes;
 - **fast disconnect/restore**: routes, DNS and firewall are restored in one pass from the journaled state.
 
-> **Status: functional, validated with a real AirVPN account on real VMs running Fedora 45, Ubuntu 24.04 LTS and Debian 12**: login, real manifest (252 servers, 3 WireGuard UDP modes), profile generation with an account key, real WireGuard handshake and IPv4/IPv6 exits via AirVPN, automatic fastest-server selection (Menkalinan, ~30-40 ms overall; Kaveh for `ch`), default key management. The Network Lock was validated on all three distros with `--keep-lan` (policy drop, endpoint flow allowed, LAN subnet allowed, full restore on disconnect), and NetworkManager coexistence on Fedora 45 Workstation. This is not a full Eddie replacement: no GUI, WireGuard only.
+> **Status: functional, validated with a real AirVPN account on real VMs running Fedora 45, Ubuntu 24.04 LTS and Debian 12**: login, real manifest (252 servers, 3 WireGuard UDP modes), profile generation with an account key, real WireGuard handshake and IPv4/IPv6 exits via AirVPN, automatic fastest-server selection (Menkalinan, ~30-40 ms overall; Kaveh for `ch`), default key management. The Network Lock was validated on all three distros with `--keep-lan` (policy drop, endpoint flow allowed, LAN subnet allowed, full restore on disconnect), and NetworkManager coexistence on Fedora 45 Workstation. **Split tunneling** (`--only` / `--except`) was validated on all three distros with A/B exit-IP proofs: included/excluded prefixes verifiably use the tunnel/direct path while the opposite traffic verifiably uses the other. This is not a full Eddie replacement: no GUI, WireGuard only.
 
 ## Architecture
 
@@ -49,6 +49,7 @@ The helper **never spawns a shell**. Executables are looked up in fixed system l
 - mandatory DNS, covered by `AllowedIPs` and restored on disconnect;
 - IPv4/IPv6 routes exclusively in the dedicated table, never replacing the main table;
 - `--keep-lan` option: directly-connected subnets, discovered by the root helper itself, stay outside the tunnel (LAN wins on exact prefix match, nftables accept rules with the kill switch);
+- split tunneling (`--only` / `--except`): user-chosen prefixes verifiably routed through or around the tunnel, with helper-side canonicalization, deduplication, count cap and default-route refusal;
 - optional, atomic nftables Network Lock (`--kill-switch`), removed last to preserve a fail-closed state if cleanup fails;
 - root state journaled before each command, aggregated rollback and `degraded` status on residual resources;
 - `flock` lock preventing two helpers from sharing the same state;
@@ -84,7 +85,7 @@ No Rust installation is needed on the host. The build image is pinned by version
 ./scripts/podman-build.sh      # release binaries with Cargo.lock
 ```
 
-The E2E pass starts a private D-Bus bus and `systemd-resolved`, generates disposable keys, connects with `--kill-switch`, checks the interface, routes, DNS and nftables, then disconnects and checks removal. A pre-existing LAN route overlapping `AllowedIPs` must remain intact in the main table. A dedicated scenario connects with `--keep-lan --kill-switch` and checks that the connected subnet is copied into the dedicated table via its physical device, that the default route goes through the tunnel, that the Network Lock explicitly allows the discovered subnet, and that disconnect removes the copy while leaving the original main-table route intact. The host network is not modified.
+The E2E pass starts a private D-Bus bus and `systemd-resolved`, generates disposable keys, connects with `--kill-switch`, checks the interface, routes, DNS and nftables, then disconnects and checks removal. A pre-existing LAN route overlapping `AllowedIPs` must remain intact in the main table. A dedicated scenario connects with `--keep-lan --kill-switch` and checks that the connected subnet is copied into the dedicated table via its physical device, that the default route goes through the tunnel, that the Network Lock explicitly allows the discovered subnet, and that disconnect removes the copy while leaving the original main-table route intact. Split-tunnel scenarios connect with `--only` and `--except` and verify with real kernel lookups (`ip route get`) that included/excluded prefixes resolve via the tunnel/main table respectively, that non-included traffic falls through to the main table, that DNS is untouched in inclusion mode, that the Network Lock allows excluded prefixes, that contradictory combinations are refused before any system change, and that disconnect removes every rule. The host network is not modified.
 
 The binaries are then produced in `target/release/`:
 
@@ -124,8 +125,8 @@ In both cases the script is idempotent and uses `sudo` only for the installation
 - checks the runtime dependencies (`ip`, `resolvectl`, `wg`);
 - installs the binaries (`/usr/local/bin/eddie-rs`, `/usr/local/sbin/eddie-rs-helper`);
 - creates the `eddie-rs` system group, adds your user to it, and writes `/etc/eddie-rs/helper.toml` (`root:root`, mode `0644`) with the detected GID and your UID in `allowed_uids` — an existing file is never overwritten (the helper serves exactly one UID);
-- installs and enables the provided systemd service;
-- installs the three pre-generated completion scripts (mode `0644`) into the first existing probed directory: bash (`/usr/share/bash-completion/completions` or `/etc/bash_completion.d`), zsh (`/usr/share/zsh/site-functions` or `/usr/local/share/zsh/site-functions`), fish (`/usr/share/fish/vendor_completions.d` or `/etc/fish/completions`);
+- installs and enables the provided systemd service, then **restarts** it so an upgrade also replaces a helper that is already running (a stale in-memory helper would reject the new client's requests; the persisted state file keeps an active tunnel manageable across the restart);
+- installs the three pre-generated completion scripts (mode `0644`) into the first existing probed directory — creating the primary one when none exists: bash (`/usr/share/bash-completion/completions` or `/etc/bash_completion.d`), zsh (`/usr/share/zsh/site-functions` or `/usr/local/share/zsh/site-functions`), fish (`/usr/share/fish/vendor_completions.d` or `/etc/fish/completions`);
 - copies `examples/airvpn.toml` and `examples/airvpn-credentials.toml` (mode `0600`) into `~/.config/eddie-rs/` when absent.
 
 Then reconnect your user session (group membership) and run `eddie-rs init` (see below).
@@ -139,8 +140,8 @@ Then reconnect your user session (group membership) and run `eddie-rs init` (see
 | `eddie-rs init [--login <login>] [--password-stdin] [--force] [--no-login]` | Write the AirVPN credentials (hidden prompt), then authenticate |
 | `eddie-rs login` | Authenticate and cache the manifest and the account keys |
 | `eddie-rs servers [--country <code>] [--search <text>] [--limit <n>] [--refresh]` | List AirVPN servers in a table, with filters |
-| `eddie-rs connect [server\|cc] [--key <name>] [--port <udp>] [--keep-lan] [--kill-switch]` | Connect: fastest server overall, fastest in country `cc`, or a given server |
-| `eddie-rs connect --profile <file> [--keep-lan] [--kill-switch]` | Connect with a local WireGuard `.conf` profile |
+| `eddie-rs connect [server\|cc] [--key <name>] [--port <udp>] [--keep-lan] [--kill-switch] [--only <prefixes>\|--except <prefixes>]` | Connect: fastest server overall, fastest in country `cc`, or a given server |
+| `eddie-rs connect --profile <file> [--keep-lan] [--kill-switch] [--only <prefixes>\|--except <prefixes>]` | Connect with a local WireGuard `.conf` profile |
 | `eddie-rs disconnect` | Remove the tunnel and restore DNS, routes and firewall |
 | `eddie-rs status` | Show the tunnel state without revealing keys |
 | `eddie-rs validate --profile <file>` | Validate a local `.conf` profile without connecting |
@@ -193,12 +194,14 @@ eddie-rs connect Aldebaran                         # a specific server
 eddie-rs connect Aldebaran --key <key-name> --port 443   # choose the account key and UDP port
 eddie-rs connect Aldebaran --keep-lan              # keep directly-connected LAN subnets outside the tunnel
 eddie-rs connect Aldebaran --kill-switch           # enable the nftables Network Lock
+eddie-rs connect --only 203.0.113.0/24,198.51.100.7  # split tunnel: ONLY these prefixes via the VPN
+eddie-rs connect --except 192.168.1.0/24 --kill-switch # split tunnel: all via the VPN EXCEPT these
 eddie-rs connect --profile ~/.config/eddie-rs.conf # local .conf profile instead of an AirVPN server
 eddie-rs status
 eddie-rs disconnect
 ```
 
-`connect` options: `--key <name>` (AirVPN key name; default: the `key` configuration setting, else `Default`, else the only available key; duplicated keys are refused), `--port <udp>` (default: first WireGuard mode of the manifest), `--keep-lan`, `--kill-switch`. `--profile` conflicts with the server argument.
+`connect` options: `--key <name>` (AirVPN key name; default: the `key` configuration setting, else `Default`, else the only available key; duplicated keys are refused), `--port <udp>` (default: first WireGuard mode of the manifest), `--keep-lan`, `--kill-switch`, `--only <prefixes>`, `--except <prefixes>`. `--profile` conflicts with the server argument.
 
 **Automatic selection.** With no argument, or with a 2-letter country code, `connect` selects the server automatically among usable candidates (valid entry IPs, not flagged as closed). Selection ranks by **measured RTT**: the `ping` binary probes a shortlist of 12 servers concurrently, each probe bounded to a few seconds, without a shell and without root. If `ping` is unavailable or no probe answers, a **load heuristic** falls back (fewest current users, then highest AirVPN base score). The chosen server, country and selection reason are printed. Automatic selection requires a determined key: `--key`, the configured default (see below), or the account's only key. "Fastest" approximates "nearest": no geographic distance data is used, only network latency. Validated on the real service: Menkalinan selected overall at 31.5 ms, Kaveh at 54.6 ms for country `ch`.
 
@@ -234,6 +237,23 @@ Disabled by default. When enabled:
 
 Only directly-connected (`scope link`) subnets are preserved: a LAN reachable through a gateway is not.
 
+### Split tunneling semantics (`--only` / `--except`)
+
+Disabled by default (full tunnel). Both options take a comma-separated list of CIDRs or plain IPs (plain IPs become `/32` or `/128` host routes), at most 32 prefixes. They are mutually exclusive.
+
+- **`--only <prefixes>` (inclusion):** only the listed prefixes are routed through the tunnel — the helper rewrites the interface `AllowedIPs` to exactly this list and adds only these routes to the dedicated table. **All other traffic, including DNS, keeps using the direct connection** (the helper deliberately does not touch `resolvectl` in this mode). Incompatible with `--kill-switch` (the Network Lock would block the direct traffic the split requires) and with `--keep-lan` (connected subnets are already outside the tunnel unless explicitly included); the CLI refuses the combination and the helper re-refuses it authoritatively.
+- **`--except <prefixes>` (exclusion):** everything goes through the tunnel except the listed prefixes. The helper installs one policy rule per prefix at priority **32763** (`to <prefix> lookup main`, IPv4 and IPv6 as needed), consulted *before* the diversion rule (32764), so excluded traffic resolves in the main table (direct connection) while everything else hits the tunnel. Combinable with `--keep-lan` and `--kill-switch`; with the Network Lock, each excluded prefix gets an nftables accept rule like a discovered LAN subnet.
+
+Security properties, enforced by the **root helper** (the client only states an intent):
+
+- every prefix is **canonicalized** (host bits truncated), **deduplicated** and **capped at 32**, both in the client parser and authoritatively in the helper;
+- the **default route** (`0.0.0.0/0` or `::/0`) is **refused** in both modes — excluding it would bypass the tunnel entirely, including it would silently disable the DNS protection of a full tunnel;
+- exclusion rules resolve through the **main table only**: no device name, gateway or arbitrary route is ever client-supplied;
+- all rules and routes are **journaled in the root state** before each command and removed on `disconnect` (fail-closed rollback unchanged);
+- in inclusion mode the tunnel `AllowedIPs` are exactly the included prefixes, so WireGuard cryptokey routing also refuses peer traffic from outside the list.
+
+**DNS caveat (inherent to split tunneling):** in `--only` mode name resolution stays on the direct connection — queries are visible to the local network/ISP. In `--except` mode DNS keeps going through the tunnel as in a full tunnel. Validated on Fedora 45, Ubuntu 24.04 and Debian 12 VMs with a real account: A/B exit-IP proofs (a pinned curl to an included/excluded prefix shows the AirVPN/real exit IP while the opposite traffic shows the other).
+
 ### Other commands
 
 ```bash
@@ -246,7 +266,7 @@ eddie-rs disconnect
 
 **Shell completions.** There is no `completions` command by design: the bash/zsh/fish scripts are pre-generated, committed in `examples/completions/` and installed directly by `install.sh` (see [Installation](#installation)). `tests/completions_fresh.rs` fails if a committed script drifts from the CLI definition, and `tests/completions_bash.rs` sources the bash script in a real bash and simulates readline completion at every level, options included — verified functionally on the Fedora 45, Ubuntu 24.04 and Debian 12 VMs. `install.sh` probes several standard target directories per shell and creates the primary one when missing, so completions work across distro variants (e.g. minimal Debian cloud images without zsh/fish installed).
 
-**Warning:** the Network Lock applies `policy drop` and only allows, outside the tunnel, loopback, the marked WireGuard flow to the endpoint IP and UDP port, and — with `--keep-lan` — the discovered directly-connected subnets. It can cut access to the LAN, DHCP and other services. Test it first in a disposable environment and keep an out-of-tunnel recovery means.
+**Warning:** the Network Lock applies `policy drop` and only allows, outside the tunnel, loopback, the marked WireGuard flow to the endpoint IP and UDP port, and — with `--keep-lan` or `--except` — the discovered LAN subnets and the excluded prefixes. It can cut access to the LAN, DHCP and other services. Test it first in a disposable environment and keep an out-of-tunnel recovery means.
 
 ### Internationalization and logging
 
