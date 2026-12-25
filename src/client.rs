@@ -1,5 +1,5 @@
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -86,9 +86,5 @@ impl Client {
         stream.set_read_timeout(timeout)?;
         stream.set_write_timeout(timeout)?;
         ipc::send_request(&mut stream, &request)
-    }
-
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
     }
 }

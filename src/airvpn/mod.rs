@@ -78,10 +78,6 @@ impl<T: Transport> AirVpnClient<T> {
         })
     }
 
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-
     /// `act=user`: authenticates and returns the user node XML.
     pub fn login(&self, credentials: &Credentials) -> Result<Zeroizing<String>> {
         self.fetch(&[("act", "user".to_string())], credentials)

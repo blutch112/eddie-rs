@@ -72,7 +72,6 @@ impl Server {
 
 #[derive(Clone, Debug)]
 pub struct Mode {
-    pub title: String,
     pub kind: String,
     pub protocol: String,
     pub port: u16,
@@ -275,7 +274,6 @@ pub fn parse_manifest(xml: &str) -> Result<Manifest> {
     if let Some(modes_node) = child(root, "modes") {
         for node in children_named(modes_node, "mode") {
             modes.push(Mode {
-                title: node.attribute("title").unwrap_or("").to_string(),
                 kind: node.attribute("type").unwrap_or("").to_string(),
                 protocol: node
                     .attribute("protocol")

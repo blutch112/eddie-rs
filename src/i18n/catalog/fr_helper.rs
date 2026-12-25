@@ -172,7 +172,6 @@ pub static CATALOG: &[(&str, &str)] = &[
     ("empty message", "message vide"),
     ("invalid message size", "taille de message invalide"),
     ("internal newline forbidden", "saut de ligne interne interdit"),
-    ("invalid response", "réponse invalide"),
     // src/client.rs
     ("unexpected response to Apply", "réponse inattendue à Apply"),
     ("unexpected response to Remove", "réponse inattendue à Remove"),

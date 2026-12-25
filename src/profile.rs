@@ -62,10 +62,6 @@ impl WireGuardProfile {
         Ok(profile)
     }
 
-    pub fn private_key(&self) -> &str {
-        &self.private_key
-    }
-
     pub fn validate(&self) -> Result<()> {
         if self.addresses.is_empty() {
             return Err(Error::Profile(

@@ -35,7 +35,6 @@ pub struct Selection {
     pub server: String,
     pub country_code: String,
     pub location: String,
-    pub ip: IpAddr,
     pub latency_ms: Option<f64>,
     pub reason: SelectionReason,
 }
@@ -172,7 +171,7 @@ pub fn select_best(
                 }
             }
         }
-        if let Some((name, ip, latency)) = best {
+        if let Some((name, _, latency)) = best {
             let server = manifest
                 .server(&name)
                 .expect("probed server comes from the manifest");
@@ -181,7 +180,6 @@ pub fn select_best(
                 server: name,
                 country_code: server.country_code.clone(),
                 location: server.location.clone(),
-                ip,
                 latency_ms: Some(latency),
                 reason: SelectionReason::Latency,
             });
@@ -196,7 +194,6 @@ pub fn select_best(
         server: server.name.clone(),
         country_code: server.country_code.clone(),
         location: server.location.clone(),
-        ip: server.ips_entry[0],
         latency_ms: None,
         reason: SelectionReason::Load,
     })
@@ -255,7 +252,6 @@ mod tests {
             auth_rsa_exponent: None,
             servers,
             modes: vec![Mode {
-                title: "WireGuard UDP".into(),
                 kind: "wireguard".into(),
                 protocol: "UDP".into(),
                 port: 1637,

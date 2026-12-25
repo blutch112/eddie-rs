@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::profile::WireGuardProfile;
@@ -98,15 +98,6 @@ pub fn write_message(stream: &mut UnixStream, payload: &[u8]) -> Result<()> {
     stream.write_all(b"\n")?;
     stream.flush()?;
     Ok(())
-}
-
-pub fn response_line(response: &Response) -> Result<Zeroizing<Vec<u8>>> {
-    let mut payload = Zeroizing::new(serde_json::to_vec(response)?);
-    if payload.contains(&b'\n') {
-        payload.zeroize();
-        return Err(Error::Ipc(tr!("invalid response").into_owned()));
-    }
-    Ok(payload)
 }
 
 #[cfg(test)]
