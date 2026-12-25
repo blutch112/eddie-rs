@@ -19,9 +19,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use cbc::cipher::block_padding::NoPadding;
 use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
-use rand::rngs::OsRng;
-use rand::RngCore;
-use rsa::{BigUint, Pkcs1v15Encrypt, RsaPublicKey};
+use rand::rngs::SysRng;
+use rand::TryRng;
+use rsa::pkcs1v15::Pkcs1v15Encrypt;
+use rsa::{BoxedUint, PublicKey};
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
@@ -45,8 +46,8 @@ impl SessionKey {
     pub fn generate() -> Self {
         let mut key = [0_u8; SESSION_KEY_BYTES];
         let mut iv = [0_u8; SESSION_IV_BYTES];
-        OsRng.fill_bytes(&mut key);
-        OsRng.fill_bytes(&mut iv);
+        SysRng.try_fill_bytes(&mut key).expect("OS RNG");
+        SysRng.try_fill_bytes(&mut iv).expect("OS RNG");
         Self {
             key: Zeroizing::new(key),
             iv: Zeroizing::new(iv),
@@ -120,10 +121,10 @@ pub fn decode_assoc(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
 }
 
 /// Wraps the session key with the RSA public key (PKCS#1 v1.5, like Eddie).
-pub fn wrap_session(public_key: &RsaPublicKey, session: &SessionKey) -> Result<Zeroizing<Vec<u8>>> {
+pub fn wrap_session(public_key: &PublicKey, session: &SessionKey) -> Result<Zeroizing<Vec<u8>>> {
     let plain = encode_assoc_bytes(&[("key", &session.key[..]), ("iv", &session.iv[..])]);
     let encrypted = public_key
-        .encrypt(&mut OsRng, Pkcs1v15Encrypt, &plain)
+        .encrypt(&mut SysRng, Pkcs1v15Encrypt, &plain)
         .map_err(|_| Error::AirVpn(tr!("failed to wrap the session key with RSA").into_owned()))?;
     Ok(Zeroizing::new(encrypted))
 }
@@ -202,28 +203,33 @@ fn pkcs7_unpad(padded: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
 
 /// Builds an RSA public key from a Base64 modulus and exponent.
 /// The AirVPN contract is RSA-4096: the modulus must be exactly 512 bytes.
-pub fn public_key_from_base64(modulus_b64: &str, exponent_b64: &str) -> Result<RsaPublicKey> {
+pub fn public_key_from_base64(modulus_b64: &str, exponent_b64: &str) -> Result<PublicKey> {
     let modulus = BASE64
         .decode(modulus_b64)
         .map_err(|_| Error::Config(tr!("invalid Base64 RSA modulus").into_owned()))?;
     let exponent = BASE64
         .decode(exponent_b64)
         .map_err(|_| Error::Config(tr!("invalid Base64 RSA exponent").into_owned()))?;
-    if BigUint::from_bytes_be(&modulus).bits() != 4096 {
+    // Exactly 4096 bits: 512 bytes with the high bit of the first byte set
+    // (equivalent to the previous BigUint bit-length check).
+    if modulus.len() != 512 || modulus[0] & 0x80 == 0 {
         return Err(Error::Config(
             tr!("the RSA modulus must be exactly 4096 bits (simple padding to 512 bytes is not enough)")
                 .into_owned(),
         ));
     }
-    RsaPublicKey::new(
-        BigUint::from_bytes_be(&modulus),
-        BigUint::from_bytes_be(&exponent),
-    )
-    .map_err(|_| Error::Config(tr!("invalid RSA public key").into_owned()))
+    let invalid = || Error::Config(tr!("invalid RSA public key").into_owned());
+    let n = BoxedUint::from_be_slice(&modulus, 4096).map_err(|_| invalid())?;
+    // Precision follows the encoded length: BoxedUint re-encodings may pad
+    // the exponent to a full limb. PublicKey::new still enforces the exponent
+    // bounds (RSADoS protection).
+    let e =
+        BoxedUint::from_be_slice(&exponent, exponent.len() as u32 * 8).map_err(|_| invalid())?;
+    PublicKey::new(n, e).map_err(|_| invalid())
 }
 
 /// Pinned AirVPN public key, used by default for all requests.
-pub fn pinned_public_key() -> Result<RsaPublicKey> {
+pub fn pinned_public_key() -> Result<PublicKey> {
     public_key_from_base64(AIRVPN_RSA_MODULUS_B64, AIRVPN_RSA_EXPONENT_B64)
 }
 
@@ -231,13 +237,13 @@ pub fn pinned_public_key() -> Result<RsaPublicKey> {
 pub(crate) mod tests {
     use super::*;
     use rsa::traits::PublicKeyParts;
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use std::sync::OnceLock;
 
     /// RSA-4096 key shared by the binary's tests (expensive generation).
-    pub(crate) fn test_private_key() -> &'static RsaPrivateKey {
-        static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-        KEY.get_or_init(|| RsaPrivateKey::new(&mut OsRng, 4096).expect("test RSA key"))
+    pub(crate) fn test_private_key() -> &'static PrivateKey {
+        static KEY: OnceLock<PrivateKey> = OnceLock::new();
+        KEY.get_or_init(|| PrivateKey::new(&mut SysRng, 4096).expect("test RSA key"))
     }
 
     fn hex(data: &[u8]) -> String {
@@ -314,7 +320,7 @@ pub(crate) mod tests {
     #[test]
     fn rsa_wrap_recovers_session_key() {
         let private = test_private_key();
-        let public = RsaPublicKey::from(private);
+        let public = PublicKey::from(private);
         let session = SessionKey::generate();
         let wrapped = wrap_session(&public, &session).expect("envelope");
         let plain = private
@@ -364,9 +370,9 @@ pub(crate) mod tests {
         let padded = [vec![0_u8; 256], vec![1_u8; 256]].concat();
         assert!(public_key_from_base64(&BASE64.encode(padded), "AQAB").is_err());
         // The 4096 test key is accepted.
-        let public = RsaPublicKey::from(test_private_key());
-        let modulus = BASE64.encode(public.n().to_bytes_be());
-        let exponent = BASE64.encode(public.e().to_bytes_be());
+        let public = PublicKey::from(test_private_key());
+        let modulus = BASE64.encode(public.n().to_be_bytes());
+        let exponent = BASE64.encode(public.e().to_be_bytes());
         assert!(public_key_from_base64(&modulus, &exponent).is_ok());
     }
 }

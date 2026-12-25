@@ -11,8 +11,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use eddie_rs::airvpn::crypto::{self, SessionKey};
 use eddie_rs::airvpn::{parse_user, AirVpnClient, Config, Credentials, HttpTransport};
+use rand::rngs::SysRng;
+use rsa::pkcs1v15::Pkcs1v15Encrypt;
 use rsa::traits::PublicKeyParts;
-use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use zeroize::Zeroizing;
 
 fn percent_decode(input: &str) -> Vec<u8> {
@@ -42,8 +44,8 @@ fn user_xml() -> String {
 
 #[test]
 fn login_over_real_http_with_encrypted_envelope() {
-    let private_key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 4096).expect("RSA key");
-    let public_key = RsaPublicKey::from(&private_key);
+    let private_key = PrivateKey::new(&mut SysRng, 4096).expect("RSA key");
+    let public_key = PublicKey::from(&private_key);
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let address = listener.local_addr().expect("address");
 
@@ -121,8 +123,8 @@ fn login_over_real_http_with_encrypted_envelope() {
         &config_path,
         format!(
             "bootstrap_urls = [\"http://{address}/\"]\nrsa_modulus = \"{}\"\nrsa_exponent = \"{}\"\ntimeout_secs = 5\n",
-            BASE64.encode(public_key.n().to_bytes_be()),
-            BASE64.encode(public_key.e().to_bytes_be())
+            BASE64.encode(public_key.n().as_ref().to_be_bytes()),
+            BASE64.encode(public_key.e().to_be_bytes())
         ),
     )
     .expect("configuration");

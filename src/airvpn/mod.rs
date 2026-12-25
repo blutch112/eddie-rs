@@ -37,7 +37,7 @@ pub use transport::{HttpTransport, Transport};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Error, Result};
@@ -65,7 +65,7 @@ pub enum ConnectAuthorization {
 pub struct AirVpnClient<T: Transport> {
     transport: T,
     config: Config,
-    public_key: RsaPublicKey,
+    public_key: PublicKey,
 }
 
 impl<T: Transport> AirVpnClient<T> {
@@ -277,8 +277,9 @@ mod tests {
     use super::*;
     use crate::airvpn::crypto::SessionKey;
     use crate::airvpn::fixtures;
+    use rsa::pkcs1v15::Pkcs1v15Encrypt;
     use rsa::traits::PublicKeyParts;
-    use rsa::{Pkcs1v15Encrypt, RsaPrivateKey};
+    use rsa::PrivateKey;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -288,7 +289,7 @@ mod tests {
     /// decrypts the parameters, records them, then encrypts its XML response
     /// with the client's session key.
     struct MockTransport {
-        private_key: &'static RsaPrivateKey,
+        private_key: &'static PrivateKey,
         response_xml: Arc<Mutex<String>>,
         requests: Requests,
         fail: bool,
@@ -311,11 +312,11 @@ mod tests {
         }
 
         fn config(&self, urls: &[&str]) -> Config {
-            let public = RsaPublicKey::from(self.private_key);
+            let public = PublicKey::from(self.private_key);
             Config::test_config(
                 urls.iter().map(|url| (*url).to_string()).collect(),
-                BASE64.encode(public.n().to_bytes_be()),
-                BASE64.encode(public.e().to_bytes_be()),
+                BASE64.encode(public.n().to_be_bytes()),
+                BASE64.encode(public.e().to_be_bytes()),
             )
         }
     }

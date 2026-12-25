@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use serde::Deserialize;
 
 use crate::airvpn::build::IpLayer;
@@ -160,7 +160,7 @@ impl Config {
     /// configuration if provided (manual RSA-4096 rotation), otherwise the
     /// AirVPN key pinned in the binary. A rotation proposed by the
     /// remote manifest is always refused (see `check_rsa_rotation`).
-    pub fn public_key(&self) -> Result<RsaPublicKey> {
+    pub fn public_key(&self) -> Result<PublicKey> {
         match (&self.rsa_modulus, &self.rsa_exponent) {
             (Some(modulus), Some(exponent)) => crypto::public_key_from_base64(modulus, exponent),
             _ => crypto::pinned_public_key(),
