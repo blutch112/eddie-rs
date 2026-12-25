@@ -1,7 +1,5 @@
 # eddie-rs security model
 
-> **Language:** this document is also available in [French](SECURITY.fr.md). English is the default documentation language; see [docs/TRANSLATIONS.md](docs/TRANSLATIONS.md).
-
 ## Boundaries
 
 1. **User profile**: file opened with `O_NOFOLLOW`, current owner, `0600` mode, 64 KiB maximum size, strict parser, one peer, validated keys and numeric-IP endpoint. Each DNS must be covered by an `AllowedIPs` of the same family; loopback is refused.
@@ -23,8 +21,8 @@ Eddie's protocol relies on HTTP without TLS with an RSA PKCS#1 v1.5 + AES-256-CB
 - **Cache**: the manifest and the user node are fetched before any write, the user is written before the manifest, and `servers --refresh` no longer persists a manifest alone (display only): the cache is only written by `login`, as a pair. Documented residual window: a crash between the two writes can leave a mixed pair, mitigated by the login comparison and `force_reauth_ts`. `force_reauth_ts` blocks profile generation and `next_update` **blocks `connect`** in normal mode (computed in i128 without overflow); only `skip_connect_check` allows a stale cache offline.
 - **Address validation**: endpoints without loopback, private, link-local, broadcast, multicast, ULA nor IPv4-mapped (documentation/CGNAT ranges not filtered, documented choice); interface addresses in `/32` or `/128` without loopback, unspecified, multicast nor link-local; non-numeric `ips_entry` entries = unusable server; `support_ipv4`/`support_ipv6` flags respected.
 - **Accepted and documented limits**: resolution of intermediate components of parent paths remains that of the kernel (no `openat2`/`RESOLVE_NO_SYMLINKS` at this stage; exploitation assumes a local attacker who already has write rights in the ancestors); CBC padding timing offers no demonstrable remote oracle (fresh session key per attempt, generic errors); the login remains visible in `Debug` (it is not a secret in the password sense).
-- **Validation on the real service with a real account (Fedora 45 VM)**: successful login, real 252-server manifest with 3 WireGuard UDP modes, profile generated with an account key, real WireGuard handshake with bidirectional traffic, IPv4 and IPv6 exits via AirVPN and AirVPN DNS applied. Earlier, with dummy credentials: RSA/AES envelope accepted, `version = "305"` required ("Incompatible version" otherwise), `software` not filtered, authentication reached ("Wrong login/password"). The helper was also validated on this VM (apply and cleanup of a bounded dummy tunnel, default route and connectivity preserved).
-- **Remaining limits**: no test of the Network Lock (`--kill-switch`) on a real VM (cutoff risk) nor of NetworkManager. LAN exceptions inside the full tunnel are now handled by `--keep-lan` (see below), covered by unit tests and the E2E namespace scenario; it has not been exercised on the real VM.
+- **Validation on the real service with a real account (Fedora 45 VM)**: successful login, real 252-server manifest with 3 WireGuard UDP modes, profile generated with an account key, real WireGuard handshake with bidirectional traffic, IPv4 and IPv6 exits via AirVPN and AirVPN DNS applied; automatic selection measured Menkalinan at 31.5 ms overall and Kaveh at 54.6 ms for country `ch`. Earlier, with dummy credentials: RSA/AES envelope accepted, `version = "305"` required ("Incompatible version" otherwise), `software` not filtered, authentication reached ("Wrong login/password"). The helper was also validated on this VM (apply and cleanup of a bounded dummy tunnel, default route and connectivity preserved).
+- **Remaining limits**: the Network Lock (`--kill-switch`) is now validated on the real VM together with `--keep-lan` (policy drop, endpoint flow allowed, discovered LAN subnet allowed, full restore on disconnect), and NetworkManager coexistence on Fedora 45 Workstation. `--keep-lan` discovery remains helper-side only (see below). What remains: the AES-CBC malleability described above, the single-UID helper design, and the absence of a GUI.
 
 ## Routing and rollback
 
@@ -41,7 +39,7 @@ The Network Lock is disabled by default. When requested, a single `nft -f -` tra
 - outside the tunnel, the flow with mark `0xca6c`, to the endpoint IP and its exact UDP port;
 - with `--keep-lan`, each directly-connected subnet discovered by the helper (`ip`/`ip6 daddr <subnet> accept`).
 
-This can interrupt LAN, DHCP and other communications. Removal restores nftables and DNS first, then deletes the recorded routes, rules and link.
+This can interrupt LAN, DHCP and other communications. Removal restores nftables and DNS first, then deletes the recorded routes, rules and link. Validated on the real Fedora 45 VM with `--keep-lan`: policy drop applied, the marked endpoint flow allowed, the discovered LAN subnet allowed, and `disconnect` restoring routes, DNS and firewall completely.
 
 ## `--keep-lan`
 
@@ -59,26 +57,31 @@ Each discovered subnet is added to the dedicated table `51820` via its physical 
 - without `ping`, or if all probes fail, a load heuristic (fewest users, then base score) is used — manifest attributes only, no network action;
 - the AirVPN `act=connect` authorization and all fail-closed checks still apply to the selected server, exactly as for an explicit name.
 
-## Default key, account data and completions installation
+Validated on the real service: Menkalinan selected overall at 31.5 ms, Kaveh at 54.6 ms for country `ch`.
+
+## Default key, account data and completion scripts
 
 - `profiles default <name>` validates the name against the cached account keys, then rewrites the configuration with `toml_edit` (other settings and comments preserved) through the same protected write path as the credentials: mode `0600`, no symlink following, random temporary file in `O_EXCL`, atomic rename. The configuration file keeps its read protections (`O_NOFOLLOW`, user-or-root owner, no group/other write).
 - `account` and `profiles` only read the cached user node; private and preshared keys are never printed (their `Debug` stays masked).
-- `completions <shell> --install` writes only a generated completion script into fixed, well-known system directories (probed per distribution) or user directories; system-wide installation re-execs the same binary through `sudo` with the original arguments, and the installed file is mode `0644`. `--user` needs no privileges.
+- **Completion scripts**: there is no `completions` CLI command by design. The bash/zsh/fish scripts are pre-generated, committed in `examples/completions/` and installed directly by `install.sh` (mode `0644`) into fixed, probed system directories; no runtime code path writes them. `tests/completions_fresh.rs` guarantees they stay in sync with the CLI definition, and `tests/completions_bash.rs` exercises the generated bash script functionally in a real bash (every level, options included).
 
 ## Logging and internationalization
 
 - Logging (`-v`, `--log-file`) never includes credentials, private/preshared keys, XML bodies or IPC payloads: only hosts, timings, counts and selection decisions. The log file is created in append mode with permissions forced to `0600`, even if it already existed.
-- Translations are an exact-match catalog: a missing or dynamic string falls back to English. Catalog entries are data, not code; they cannot alter control flow. Log messages intentionally remain plain English (canonical debugging language) and are not translated.
+- Translations are an exact-match catalog: a missing or dynamic string falls back to English. Catalog entries are data, not code; they cannot alter control flow. Log messages intentionally remain plain English (canonical debugging language) and are not translated. Application translations are contributed through `src/i18n/catalog/` (see `CONTRIBUTING.md`); the documentation itself is English only.
 
 ## Validation performed and limits
 
-- Unit, CLI and integration tests pass under Podman (see `scripts/podman-test.sh`); Clippy passes with `-D warnings` and `cargo fmt --check` is clean. The same checks run in CI on every push and pull request (`.github/workflows/ci.yml`).
+- 118 unit, CLI and integration tests pass under Podman (see `scripts/podman-test.sh`); Clippy passes with `-D warnings` and `cargo fmt --check` is clean. The same checks run in CI on every push and pull request (`.github/workflows/ci.yml`); tagging `v*` triggers the release workflow (`.github/workflows/release.yml`), which re-runs the tests before packaging the release tarball with `SHA256SUMS`.
 - The E2E script validates in a disposable namespace the WireGuard creation, IPv4/IPv6 addresses, dedicated policy routing, resolved, the nftables transaction and the cleanup.
 - The E2E also checks that a pre-existing LAN route overlapping `AllowedIPs` stays in the main table during and after the tunnel, and that a `--keep-lan --kill-switch` scenario copies the connected subnet into the dedicated table via its physical device, allows it in nftables, and removes the copy on disconnect while the original route stays intact.
 - The AirVPN module is validated by fixtures and a **mock server** that opens the RSA envelope, decrypts the parameters (`act`, `login`, `password`, `software`…) and encrypts its answers with the client's session key, including **through a real local HTTP server** to cover the transport; the tests also cover the NIST AES-256-CBC vectors, padding, corrupted or oversized answers, redirects, refused RSA rotations, file and directory permissions, secret leaks in `Debug` and TOML errors, invalid generated profiles (loopback/private/link-local/mapped endpoint, missing DNS, invalid keys, non-host interface prefix) and the fail-closed `act=connect`.
 - An independent review of the module led to fixing: fail-open `act=connect`, `Debug` exposing secrets, source excerpts in TOML errors, unprotected configuration read, improvable cache write, missing cache freshness, silently filtered `ips_entry` entries and incomplete endpoint validation.
-- **Real-account validation on a Fedora 45 VM**: login, real manifest (252 servers), profile generation, real WireGuard handshake with bidirectional traffic, IPv4/IPv6 exits and AirVPN DNS applied; helper apply and cleanup validated on the same VM.
-- Still to validate on a disposable machine: the Network Lock (`--kill-switch`) in real conditions, NetworkManager and the hardened systemd service.
+- **Real-account validation on a Fedora 45 VM**: login, real manifest (252 servers, 3 WireGuard UDP modes), profile generation with an account key, real WireGuard handshake with bidirectional traffic, IPv4/IPv6 exits and AirVPN DNS applied; automatic selection measured Menkalinan at 31.5 ms overall and Kaveh at 54.6 ms for `ch`; helper apply and cleanup validated on the same VM (default route preserved).
+- **Network Lock on the real VM**: validated with `--keep-lan` — `policy drop` applied, the marked endpoint flow allowed, the discovered LAN subnet allowed, and `disconnect` restoring everything.
+- **NetworkManager coexistence** validated on Fedora 45 Workstation: NetworkManager stays running and connected, per-interface DNS via `resolvectl`, no conflict.
+- **Release tarball installation** verified in its flat layout (binaries next to `install.sh`) with the `SHA256SUMS` check; the bash completion script was verified functionally on the VM at every level, options included.
+- **Honest remaining limits**: no GUI; the helper serves a single UID by design; the AES-CBC-without-MAC malleability described in the residual risks section remains. Examples and tests use documentation IP ranges only (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24), never real account data.
 - The sequential helper avoids races between its own clients, but does not protect against another root administrator modifying the same resources.
 - Rust does not by itself fix logic or configuration errors.
 
