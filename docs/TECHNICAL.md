@@ -77,7 +77,15 @@ unavailable (rootless container), and that an empty selection is refused
 client-side. The host network is not modified.
 
 The binaries are produced in `target/release/`: `eddie-rs` and
-`eddie-rs-helper`.
+`eddie-rs-helper`. They are built for `x86_64-unknown-linux-musl` with
+`-C relocation-model=static`: fully static, non-PIE executables that run on
+any x86_64 Linux distribution regardless of its glibc version. (Rust defaults
+to static PIE on musl, which keeps an INTERP segment pointing at the musl
+loader and fails to exec on systems without musl; `relocation-model=static`
+produces a true static binary. Cargo does not invalidate its cache when
+RUSTFLAGS change, so the musl build uses a dedicated `target/musl-static`
+directory.) The GitHub release workflow builds the same way and publishes
+`eddie-rs-<tag>-x86_64-unknown-linux-musl.tar.gz` plus `SHA256SUMS`.
 
 ## Installation details
 

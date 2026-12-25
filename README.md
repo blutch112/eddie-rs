@@ -41,13 +41,16 @@ Download the latest tarball from the
 (replace `<version>` with the release tag, e.g. `v0.4.0`):
 
 ```bash
-curl -LO https://github.com/blutch112/eddie-rs/releases/download/<version>/eddie-rs-<version>-x86_64-unknown-linux-gnu.tar.gz
+curl -LO https://github.com/blutch112/eddie-rs/releases/download/<version>/eddie-rs-<version>-x86_64-unknown-linux-musl.tar.gz
 curl -LO https://github.com/blutch112/eddie-rs/releases/download/<version>/SHA256SUMS
 sha256sum -c SHA256SUMS
-tar xzf eddie-rs-<version>-x86_64-unknown-linux-gnu.tar.gz
+tar xzf eddie-rs-<version>-x86_64-unknown-linux-musl.tar.gz
 cd eddie-rs-<version>
 ./install.sh
 ```
+
+The binaries are **statically linked** (musl): they run on any x86_64 Linux
+distribution, whatever its glibc version.
 
 The script verifies the checksums, installs the binaries and the systemd
 service, creates the `eddie-rs` group (reconnect your session afterwards)
