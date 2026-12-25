@@ -1,0 +1,418 @@
+# Technical documentation
+
+Implementation details for contributors and curious users. For day-to-day use,
+see [README.md](../README.md); for the threat model, see
+[SECURITY.md](../SECURITY.md); for building and contributing, see
+[CONTRIBUTING.md](../CONTRIBUTING.md).
+
+## Architecture
+
+```text
+eddie-rs (user UID)
+    │ line-delimited JSON, 64 KiB maximum
+    ▼
+Unix socket /run/eddie-rs/helper.sock
+    │ SO_PEERCRED + a single allowed UID
+    ▼
+eddie-rs-helper (root, reduced capabilities)
+    ├── ip : link, addresses, MTU, routes and policy routing
+    ├── wg : kernel WireGuard configuration
+    ├── resolvectl : per-interface DNS and restoration
+    └── nft : optional Network Lock
+```
+
+The helper **never spawns a shell**. Executables are looked up in fixed system
+locations, with a minimal `PATH`. Profiles and requests are never logged in
+cleartext. The service unit pins the capability set
+(`CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_BPF CAP_PERFMON`, enforced by
+`scripts/security-check.sh`) and sets `RuntimeDirectoryPreserve=yes` so the
+journaled state survives a service restart.
+
+## Features (implementation notes)
+
+- validation of standard WireGuard `.conf` profiles, with a single `[Peer]`;
+- 32-byte Base64 keys, addresses/CIDR, MTU, `ListenPort`, keepalive and
+  numeric-IP endpoint;
+- rejection of unknown or active directives: `PostUp`, `PostDown`, `PreUp`,
+  `PreDown`, `SaveConfig`, `Table` and user-supplied `FwMark`;
+- connect, disconnect and status through a dedicated root helper restricted to
+  a single UID;
+- mandatory DNS, covered by `AllowedIPs` and restored on disconnect;
+- IPv4/IPv6 routes exclusively in the dedicated table 51820, never replacing
+  the main table;
+- root state journaled before each command (`state.json`, mode `0600`),
+  aggregated rollback and `degraded` status on residual resources;
+- `flock` lock preventing two helpers from sharing the same state;
+- WireGuard configuration passed through a sealed `memfd`, with no key file on
+  disk;
+- credentials and key cache in `0600` with `O_NOFOLLOW`, atomic writes,
+  zeroized secrets;
+- runtime internationalization: all user-facing strings are English in the
+  source and translated at runtime (French catalog in `src/i18n/catalog/`);
+  the language is detected from `EDDIE_RS_LANG`/`LC_ALL`/`LC_MESSAGES`/`LANG`;
+- logging for debugging: `-v`/`-vv`/`-vvv` on stderr and `--log-file <path>`
+  (mode `0600`), without any secret.
+
+## Building and testing with Podman
+
+No Rust installation is needed on the host. The build image is pinned by
+version and by digest in `Containerfile`, and the Cargo dependencies are
+locked in `Cargo.lock`.
+
+```bash
+./scripts/podman-test.sh       # unit, integration, mock AirVPN and CLI tests
+./scripts/podman-e2e.sh        # tunnel, DNS, routes, keep-lan, nftables, app-mode fail-closed
+./scripts/podman-build.sh      # release binaries with Cargo.lock
+./scripts/security-check.sh    # static security tripwires
+```
+
+The E2E pass starts a private D-Bus bus and `systemd-resolved`, generates
+disposable keys, connects with `--kill-switch`, checks the interface, routes,
+DNS and nftables, then disconnects and checks removal. A pre-existing LAN
+route overlapping `AllowedIPs` must remain intact in the main table. A
+dedicated scenario connects with `--keep-lan --kill-switch` and checks the
+connected subnet handling. An application-mode scenario verifies that
+`connect --apps` fails closed and rolls back every resource where bpf(2) is
+unavailable (rootless container), and that an empty selection is refused
+client-side. The host network is not modified.
+
+The binaries are produced in `target/release/`: `eddie-rs` and
+`eddie-rs-helper`.
+
+## Installation details
+
+`install.sh` is idempotent and uses `sudo` only for the installation steps:
+
+- verifies `SHA256SUMS` next to the binaries when present;
+- checks the runtime dependencies (`ip`, `resolvectl`, `wg`) and tells the
+  user what to install when something is missing;
+- installs the binaries (`/usr/local/bin/eddie-rs`,
+  `/usr/local/sbin/eddie-rs-helper`);
+- creates the `eddie-rs` system group, adds your user to it, and writes
+  `/etc/eddie-rs/helper.toml` (`root:root`, mode `0644`) with the detected
+  GID and your UID in `allowed_uids` — an existing file is never overwritten
+  (the helper serves exactly one UID);
+- installs and enables the provided systemd service;
+- installs the three pre-generated completion scripts (mode `0644`) into the
+  first existing probed directory: bash (`/usr/share/bash-completion/completions`
+  or `/etc/bash_completion.d`), zsh (`/usr/share/zsh/site-functions` or
+  `/usr/local/share/zsh/site-functions`), fish
+  (`/usr/share/fish/vendor_completions.d` or `/etc/fish/completions`);
+- copies `examples/airvpn.toml` and `examples/airvpn-credentials.toml`
+  (mode `0600`) into `~/.config/eddie-rs/` when absent.
+
+Known limit: the script does not restart an already-running helper after an
+upgrade — restart it manually (`sudo systemctl restart eddie-rs-helper`) so
+the new binary takes over.
+
+## Command reference (detailed)
+
+Global options: `--socket <path>` (helper Unix socket, default
+`/run/eddie-rs/helper.sock`), `--config <file>` (AirVPN configuration file,
+default `~/.config/eddie-rs/airvpn.toml`, `$XDG_CONFIG_HOME` respected),
+`-v`/`-vv`/`-vvv` (logging verbosity) and `--log-file <path>` (debug log file,
+mode `0600`).
+
+### `init`
+
+```bash
+eddie-rs init
+# Asks for the AirVPN login and password (hidden prompt, never echoed nor
+# logged), writes ~/.config/eddie-rs/airvpn-credentials.toml (mode 0600),
+# then authenticates.
+```
+
+Options: `--login <login>` (non-interactive login, required with
+`--password-stdin`), `--password-stdin` (read the password from stdin, for
+scripts), `--force` (replace an existing credentials file), `--no-login`
+(only write the credentials file).
+
+### `login` and `servers`
+
+`login` fetches the manifest and the user node **before any write**, then
+persists them as a pair (user node first, manifest last) so two cache
+generations are never mixed. It displays a summary table and warns when the
+server requests re-authentication (`force_reauth_ts`).
+
+```bash
+eddie-rs servers                    # all servers from the cached manifest
+eddie-rs servers --country de       # filter by country code
+eddie-rs servers --search aldebaran # substring on name or city
+eddie-rs servers --limit 10         # cap the displayed rows
+eddie-rs servers --refresh          # reload the manifest for display only
+```
+
+`--refresh` never persists: only `login` writes the cache. In normal mode, a
+stale manifest (`next_update` exceeded) **blocks** `connect`; only
+`skip_connect_check = true` allows working offline with an old cache.
+
+### `connect`
+
+```bash
+eddie-rs connect                                   # fastest server overall
+eddie-rs connect ch                                # fastest server in Switzerland
+eddie-rs connect Aldebaran                         # a specific server
+eddie-rs connect Aldebaran --key <name> --port 443 # choose key and UDP port
+eddie-rs connect Aldebaran --keep-lan              # keep the LAN outside
+eddie-rs connect Aldebaran --kill-switch           # Network Lock
+eddie-rs connect --apps                            # per-application VPN
+eddie-rs connect --profile ~/.config/eddie-rs.conf # local .conf profile
+```
+
+Options: `--key <name>` (default: the `key` configuration setting, else
+`Default`, else the only available key; duplicated keys are refused),
+`--port <udp>` (default: first WireGuard mode of the manifest), `--keep-lan`,
+`--kill-switch`, `--apps` (conflicts with `--kill-switch` and `--keep-lan`).
+`--profile` conflicts with the server argument.
+
+**Automatic selection.** With no argument, or with a 2-letter country code,
+`connect` ranks usable candidates (valid entry IPs, not flagged as closed) by
+**measured RTT**: the `ping` binary probes a shortlist of 12 servers
+concurrently, each probe bounded to a few seconds, without a shell and
+without root. If `ping` is unavailable or no probe answers, a **load
+heuristic** falls back (fewest current users, then highest AirVPN base
+score). Automatic selection requires a determined key: `--key`, the
+configured default, or the account's only key. "Fastest" approximates
+"nearest": only network latency is used, no geographic data.
+
+Before connecting, the client checks that the cached keys belong to the
+configured account, that the manifest is fresh, and asks AirVPN for
+connection authorization (`act=connect`, **fail-closed**: unreadable
+credentials, network error or unexpected answer block the connection; only
+the explicit troubleshooting setting `skip_connect_check = true` overrides
+this).
+
+### `profiles` and `account`
+
+```bash
+eddie-rs profiles                     # list the account's WireGuard keys
+eddie-rs profiles default Yoga        # use the "Yoga" key by default
+eddie-rs profiles default --clear     # remove the default
+eddie-rs account                      # subscription info, no private keys
+```
+
+The default key is stored as `key = "<name>"` in the configuration file
+(rewritten mode `0600`, other settings and comments preserved). The AirVPN
+API is **read-only**: keys cannot be created or renamed remotely.
+
+### `status`
+
+`status` distinguishes four states: connected (recent handshake), interface
+present awaiting handshake, disconnected, and degraded (residual resources
+after a failed cleanup — re-run `disconnect`).
+
+### Shell completions
+
+There is no `completions` command by design: the bash/zsh/fish scripts are
+pre-generated, committed in `examples/completions/` and installed directly by
+`install.sh`. `tests/completions_fresh.rs` fails if a committed script drifts
+from the CLI definition, and `tests/completions_bash.rs` exercises the
+generated bash script functionally in a real bash (every level, options
+included).
+
+## `--keep-lan` semantics
+
+Disabled by default. When enabled:
+
+- the **root helper discovers the directly-connected subnets itself**
+  (`ip -o route show table main scope link`, IPv4 and IPv6) before any
+  firewall or route change; the client supplies no prefix. Discovery is
+  capped at 64 subnets, deduplicated, excludes the tunnel interface and
+  validates device names;
+- each discovered subnet is added to the **dedicated routing table 51820 via
+  its physical device**, so LAN traffic stays outside the tunnel while the
+  default route goes through the tunnel;
+- **LAN wins on an exact prefix match**: if a discovered subnet exactly
+  matches an `AllowedIP`, no tunnel route is added for that prefix;
+- with `--kill-switch`, the nftables Network Lock gets an **accept rule per
+  discovered subnet**, in addition to loopback, the tunnel interface and the
+  marked WireGuard flow to the endpoint;
+- all these routes are recorded in the root state and removed on
+  `disconnect`; the original main-table routes are never modified.
+
+Only directly-connected (`scope link`) subnets are preserved: a LAN reachable
+through a gateway is not.
+
+## Application split tunneling (`apps`, `connect --apps`)
+
+By default the tunnel carries **all** traffic. With `--apps`, only the
+selected applications use the VPN; everything else stays on the direct
+connection.
+
+```bash
+eddie-rs apps                    # interactive checkbox list (requires a terminal)
+eddie-rs apps list               # table: application, process name, VPN yes/no
+eddie-rs apps enable firefox chromium
+eddie-rs apps disable chromium
+eddie-rs apps clear
+eddie-rs connect --apps          # only selected applications use the VPN
+```
+
+Mechanism:
+
+- `eddie-rs apps` scans the standard XDG `.desktop` directories and shows an
+  interactive checkbox list. The selection (process names) is saved in
+  `apps.toml` next to the AirVPN configuration, mode `0600`.
+- On `connect --apps`, the root helper loads a **fixed, hand-assembled eBPF
+  program** (19 instructions, no user-supplied bytecode) and attaches it to
+  the root cgroup v2 at the socket-creation hook. For every new socket, the
+  program looks up the process name (comm, 15 characters max) in a hash map
+  holding the selection and, on match, sets the socket mark `0xca6d`. The
+  comm buffer is pre-zeroed so the lookup key is deterministic on every
+  kernel (older kernels use `strscpy`, which does not pad the buffer).
+- A policy rule `fwmark 0xca6d lookup 51820` (priority 32764, IPv4 and IPv6)
+  diverts only marked traffic into the WireGuard table. Unmarked traffic
+  never touches the tunnel.
+- The helper keeps the program and map descriptors open for the session and
+  detaches the program on `disconnect`. The attach uses
+  `BPF_F_ALLOW_OVERRIDE`, so a program left behind by a crashed or restarted
+  helper is **replaced** (never stacked) on the next `connect --apps`.
+- **DNS pinning**: a marked process creates its DNS query socket with the
+  application mark, so queries to a non-loopback resolver would be diverted
+  into the tunnel. The helper therefore pins each non-loopback nameserver of
+  `resolv.conf(5)` as a host route (/32, /128) in the dedicated table via its
+  main-table device and gateway — the same mechanism as `--keep-lan`.
+  Loopback resolvers (the systemd-resolved stub) need no pin: the local table
+  (priority 0) already wins. Discovery is best effort per server (cap 8
+  servers, file ≤ 64 KiB, not group/other-writable), journaled and removed on
+  `disconnect`.
+
+Limitations, by design:
+
+- matching is on the **process name** (comm), not the binary path: wrapper
+  launchers (flatpak, snap, `env` wrappers) may show a different name than
+  expected — check `eddie-rs apps list` (column "Binary (process name)");
+- only **new** sockets are marked: restart an application after connecting if
+  it was already running;
+- `--apps` refuses `--kill-switch` and `--keep-lan`;
+- a selected application can send arbitrary traffic to the pinned resolver
+  addresses directly (a /32 surface per server) — accepted and documented in
+  [SECURITY.md](../SECURITY.md);
+- requires kernel >= 5.8 with cgroup v2; the helper service carries
+  `CAP_BPF` and `CAP_PERFMON` for this feature.
+
+## Local WireGuard profiles
+
+The profile must be a regular file owned by you, in `0600`, with no symbolic
+link. The shipped example uses documentation ranges only (endpoint
+`192.0.2.10`) — never real account data:
+
+```bash
+cp examples/wg-example.conf ~/.config/eddie-rs.conf
+chmod 600 ~/.config/eddie-rs.conf
+# Replace the dummy values with those of your provider.
+
+eddie-rs validate --profile ~/.config/eddie-rs.conf
+eddie-rs connect --profile ~/.config/eddie-rs.conf
+```
+
+## AirVPN provider (WireGuard only)
+
+The client reproduces Eddie's flow: `act=manifest` for the server and mode
+list, `act=user` for the account's WireGuard keys/addresses, `act=connect`
+for the authorization before connecting, then generation of a profile that
+goes through **exactly the same validations** as local `.conf` profiles and
+through the same root helper.
+
+### Configuration
+
+`install.sh` copies the example files into `~/.config/eddie-rs/`. The
+credentials file is refused if it is a symbolic link, if it does not belong to
+you or if its permissions are broader than `0600`. The configuration file is
+also protected (`O_NOFOLLOW`, user-or-root owner, no group/other write)
+because it controls the bootstrap URLs and the trusted RSA key. The cache
+(`~/.config/eddie-rs/cache/user.xml`) **contains the account's WireGuard
+private keys**: it is written in `0600` via a randomly-named temporary file
+in `O_EXCL` then atomic rename, and must not be shared or committed.
+
+### Bootstrap security choices
+
+Eddie contacts its bootstraps over plain HTTP with an RSA-4096 + AES-256-CBC
+envelope **without MAC**, and accepts an RSA key replaced by the remote
+manifest. The AirVPN endpoints do not present a valid TLS certificate for
+their names/IPs (verified), so strict HTTPS is not usable there as-is. This
+client:
+
+- **pins the AirVPN RSA-4096 key** shipped with Eddie into the binary: an
+  attacker on the HTTP channel can neither decrypt the credentials nor
+  impersonate the server without breaking RSA/AES;
+- **refuses any key rotation proposed by the manifest**, without exception:
+  a legitimate rotation is done manually via `rsa_modulus`/`rsa_exponent`;
+- uses the AES session key **only once per contacted host**, follows **no
+  redirect**, accepts only **HTTP 200**, bounds the response size and the
+  number of XML nodes, refuses DTDs and validates the decrypted XML before
+  use;
+- offers `require_tls = true` to only use `https://` URLs with strict TLS
+  verification (for a custom bootstrap);
+- applies **fail-closed** on `act=connect` (see above);
+- sends `version = "305"` by default: this is the **protocol version filtered
+  by AirVPN** ("Incompatible version" otherwise), validated on the real
+  service; update it if AirVPN raises the minimum accepted version.
+
+Residual risk assumed and documented in [SECURITY.md](../SECURITY.md):
+AES-CBC without MAC remains malleable (XML validation is **not** proof of
+authenticity) and the HTTP channel allows denial of service.
+
+### Differences with Eddie on this flow
+
+- numeric-IP endpoints only: any non-numeric `ips_entry` entry makes the
+  server unusable (no silent filtering, no DNS resolution);
+- endpoints restricted to IPs outside dangerous categories: loopback,
+  private, link-local, broadcast, multicast, ULA and IPv4-mapped are refused;
+  interface addresses must be host `/32` or `/128` IPs;
+- bounded XML: DTD refused, 200,000 nodes and 64 nesting levels maximum;
+- `entry_index` is interpreted **per address family**, like Eddie, with
+  configurable `entry_ip_layer` (`ipv4-ipv6` by default), and the explicit
+  `support_ipv4`/`support_ipv6` flags are respected;
+- the DNS provided by AirVPN is applied by the helper (Eddie removes it from
+  the WireGuard configuration by default);
+- key selection without silent fallback (see `connect` above);
+- `act=connect` **fail-closed**, with a required `<connect>` root, and the
+  key cache is bound to the account;
+- manifest freshness is enforced (`next_update` blocks `connect` in normal
+  mode) and `force_reauth_ts` blocks profile generation;
+- the client honestly identifies as `eddie-rs_<version>` in `software`.
+
+## NetworkManager
+
+Coexistence with NetworkManager is validated on Fedora 45 Workstation: the
+helper configures DNS **per interface** through `resolvectl` (the AirVPN
+servers on `eddie-rs0`, with the `~.` routing domain), so it does not
+conflict with NetworkManager's own DNS configuration, and `disconnect`
+reverts everything.
+
+## Intentional differences with Eddie
+
+- a single peer and numeric-IP endpoint, without DNS resolution;
+- mandatory DNS to avoid a silent leak;
+- profile `AllowedIPs` preserved instead of being globally overwritten;
+- fixed `FwMark` and routing table, reserved for the helper;
+- marked policy routing instead of taking over all of Eddie's custom routes;
+- **`--keep-lan` instead of manual LAN routes**: the directly-connected
+  subnets are discovered by the root helper itself;
+- **OpenVPN is out of scope**: the project deliberately stays focused on
+  WireGuard;
+- not yet: blocking handshake wait in `connect`, GUI, SSH/SSL tunnels or
+  automatic update.
+
+## Validation performed
+
+- 142 unit, CLI and integration tests under Podman (clippy `-D warnings`,
+  `cargo fmt --check` clean), plus the privileged E2E namespace and the
+  static security tripwires — all re-run in CI on every push
+  (`.github/workflows/ci.yml`, `.github/workflows/security.yml`);
+- real AirVPN account on Fedora 45, Ubuntu 24.04 and Debian 12 VMs: login,
+  real manifest (252 servers, 3 WireGuard UDP modes), profile generation,
+  real WireGuard handshake, IPv4/IPv6 exits, automatic fastest-server
+  selection, Network Lock with `--keep-lan`, NetworkManager coexistence,
+  application split tunneling (selected binary exits via AirVPN while
+  non-selected traffic stays direct, including on Debian 12 in uplink DNS
+  mode), helper restart recovery;
+- release tarball installation verified in its flat layout with the
+  `SHA256SUMS` check.
+
+Honest remaining limits: no GUI; the helper serves a single UID by design;
+the AES-CBC-without-MAC malleability of the AirVPN bootstrap protocol
+(details in [SECURITY.md](../SECURITY.md)). All examples and tests use
+documentation IP ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) —
+never real account data.
