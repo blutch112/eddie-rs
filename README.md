@@ -65,7 +65,7 @@ The helper **never spawns a shell**. Executables are looked up in fixed system l
 - AirVPN bootstrap with **pinned** RSA key, manifest key rotations refused by default, no HTTP redirect followed, bounded responses and strict XML;
 - credentials and key cache in `0600` with `O_NOFOLLOW`, secrets zeroized;
 - 118 tests: unit tests with a fake system executor, a mock AirVPN server replaying the encrypted protocol, CLI/integration tests and a privileged E2E in a disposable namespace;
-- CI workflow (format, clippy `-D warnings`, tests) and release workflow (tagged `v*` builds, checksums and publishes the release tarball); contribution guide in `CONTRIBUTING.md`.
+- CI workflow (format, clippy `-D warnings`, tests), **security workflow** (static tripwires, runtime invariants, `cargo-audit`, gitleaks — see `.github/workflows/security.yml`) and release workflow (tagged `v*` builds, checksums and publishes the release tarball); contribution guide in `CONTRIBUTING.md`.
 
 ## Runtime prerequisites
 
@@ -340,7 +340,7 @@ See [SECURITY.md](SECURITY.md) for the full threat model. Validated: 118 tests u
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md): the Podman-based build/test workflow, the CI checks that must stay green (`.github/workflows/ci.yml`), the release workflow (`.github/workflows/release.yml`, triggered by `v*` tags), the i18n catalog rules (`src/i18n/catalog/`) and the non-negotiable security rules. This documentation is written in **English only**; application translations are contributed through the catalogs in `src/i18n/catalog/`. The CI workflow, the release workflow and this documentation must be updated together with any evolution of the development process.
+See [CONTRIBUTING.md](CONTRIBUTING.md): the Podman-based build/test workflow, the CI checks that must stay green (`.github/workflows/ci.yml`), the security non-regression workflow (`.github/workflows/security.yml`: static tripwires, runtime invariants, dependency audit, secret scanning), the release workflow (`.github/workflows/release.yml`, triggered by `v*` tags), the i18n catalog rules (`src/i18n/catalog/`) and the non-negotiable security rules. This documentation is written in **English only**; application translations are contributed through the catalogs in `src/i18n/catalog/`. The CI workflow, the release workflow and this documentation must be updated together with any evolution of the development process.
 
 ## License and attribution
 

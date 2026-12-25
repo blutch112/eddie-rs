@@ -45,6 +45,8 @@ request and must stay green:
       behavior changes. Documentation is written in **English only**.
 - [ ] When the CLI definition (`src/cli.rs`) changes, the pre-generated
       completion scripts are refreshed (see below) and committed.
+- [ ] `bash scripts/security-check.sh` and `cargo test --test security` pass
+      (the security workflow, see below).
 - [ ] This file and the CI workflow are updated when the development process
       itself evolves (new checks, new commands, new supported platforms).
 
@@ -68,6 +70,24 @@ scripts embed help texts):
 ```bash
 EDDIE_RS_LANG=en EDDIE_RS_REGENERATE_COMPLETIONS=1 cargo test --test completions_fresh
 ```
+
+## Security checks
+
+`.github/workflows/security.yml` runs on every push and pull request (plus a
+weekly dependency re-audit) and must stay green:
+
+- `scripts/security-check.sh`: static tripwires mapping each security
+  property of `SECURITY.md` to a greppable invariant (no shell, SO_PEERCRED,
+  single UID, root-owned executables, pinned RSA key, fail-closed default,
+  0600/`O_NOFOLLOW` files, no secrets in logging statements).
+- `tests/security.rs`: runtime invariants (fail-closed `act=connect` default,
+  single-UID dedication, normalized socket path, 4096-bit pinned key,
+  refused manifest RSA rotation, no key material in log files).
+- `cargo-audit`: dependency vulnerabilities (RustSec advisory database).
+- gitleaks: secret scanning of the full git history.
+
+When a security property evolves, update the tripwires, the invariant tests
+and `SECURITY.md` in the same pull request.
 
 ## Internationalization (i18n) of the application
 

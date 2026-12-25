@@ -1,0 +1,67 @@
+name: Security
+
+# Non-regression security checks, complementary to CI:
+# - static tripwires on the security invariants (scripts/security-check.sh);
+# - runtime security invariants (tests/security.rs);
+# - dependency vulnerability audit (RustSec/cargo-audit);
+# - secret scanning of the full git history (gitleaks).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly re-audit of dependencies, even without new commits.
+    - cron: '0 6 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  invariants:
+    name: Security invariants (static tripwires + runtime tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Static security tripwires
+        run: bash scripts/security-check.sh
+
+      - name: Runtime security invariants
+        run: cargo test --test security --locked
+
+  dependencies:
+    name: Dependency vulnerability audit (cargo-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit dependencies against the RustSec advisory database
+        run: cargo audit --locked
+
+  secrets:
+    name: Secret scanning (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan for committed secrets
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_SUMMARY: true

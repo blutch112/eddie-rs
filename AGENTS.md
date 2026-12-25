@@ -28,8 +28,12 @@ bash scripts/podman-build.sh # release binaries
 
 Before finishing any change: `cargo fmt`, `cargo clippy --all-targets -- -D
 warnings`, full `cargo test --all-targets`, and `scripts/podman-e2e.sh` when
-touching the helper, IPC, routing, DNS or firewall. CI (`.github/workflows/`)
-must stay green and be updated when the process evolves.
+touching the helper, IPC, routing, DNS or firewall. Also run
+`bash scripts/security-check.sh` and `cargo test --test security` when
+touching security-sensitive code. CI (`.github/workflows/`: ci.yml,
+security.yml, release.yml) must stay green and be updated when the process
+evolves; security invariants live in `scripts/security-check.sh` and
+`tests/security.rs` and must be updated with any security property change.
 
 ## Architecture
 
