@@ -150,7 +150,7 @@ _eddie__rs() {
             return 0
             ;;
         eddie__subcmd__rs__subcmd__connect)
-            opts="-p -v -h --profile --key --port --keep-lan --kill-switch --socket --config --verbose --log-file --help"
+            opts="-p -v -h --profile --key --port --keep-lan --kill-switch --only --except --socket --config --verbose --log-file --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -169,6 +169,14 @@ _eddie__rs() {
                     return 0
                     ;;
                 --port)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --only)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --except)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

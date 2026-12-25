@@ -60,6 +60,16 @@ forbid "no password in tracing statements" '(trace|debug|info|warn|error)!\(.*pa
 forbid "no private key in tracing statements" '(trace|debug|info|warn|error)!\(.*private_key' src/
 forbid "no preshared key in tracing statements" '(trace|debug|info|warn|error)!\(.*preshared' src/
 
+echo "=== Split tunneling ==="
+# Client-supplied prefixes are re-validated by the root helper before any
+# system change: capped, canonicalized, default route refused, and the
+# contradictory include + kill-switch combination refused.
+require "split-tunnel prefix cap enforced helper-side" 'MAX_SPLIT_PREFIXES' src/helper/wireguard.rs
+require "split prefixes canonicalized helper-side" 'fn normalize_split_prefixes' src/helper/wireguard.rs
+require "default route refused in split lists" 'fn refuse_default_route' src/helper/wireguard.rs
+require "include + kill-switch refused helper-side" 'only cannot be combined with --kill-switch' src/helper/wireguard.rs
+require "exclusion rules use a fixed priority" 'EXCLUDE_RULE_PRIORITY' src/helper/wireguard.rs
+
 echo
 if [[ "${FAIL}" -eq 0 ]]; then
     echo "All static security tripwires passed."

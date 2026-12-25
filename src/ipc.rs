@@ -4,19 +4,43 @@ use std::os::unix::net::UnixStream;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use ipnet::IpNet;
+
 use crate::error::{Error, Result};
 use crate::profile::WireGuardProfile;
 use crate::tr;
 use crate::MAX_IPC_MESSAGE_BYTES;
 
+/// Split-tunnel intent expressed by the unprivileged client. The root helper
+/// re-validates every prefix (canonicalization, deduplication, count cap,
+/// default-route refusal) before applying anything: the client only states
+/// an intent, the helper stays authoritative over the system configuration.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SplitConfig {
+    /// Default: the profile's AllowedIPs are routed through the tunnel.
+    #[default]
+    Full,
+    /// Only the listed prefixes go through the tunnel; everything else
+    /// (including DNS) keeps using the direct connection.
+    Include { prefixes: Vec<IpNet> },
+    /// Everything goes through the tunnel except the listed prefixes, which
+    /// keep using the direct connection.
+    Exclude { prefixes: Vec<IpNet> },
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Apply {
-        profile: WireGuardProfile,
+        // Boxed to keep the enum variants size-comparable (clippy
+        // large_enum_variant); serde transparently handles the box.
+        profile: Box<WireGuardProfile>,
         kill_switch: bool,
         #[serde(default)]
         keep_lan: bool,
+        #[serde(default)]
+        split: SplitConfig,
     },
     Remove,
     Status,
@@ -103,6 +127,7 @@ pub fn write_message(stream: &mut UnixStream, payload: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use std::thread;
 
     #[test]
@@ -146,5 +171,57 @@ mod tests {
         });
         assert!(read_message(&client).is_err());
         handle.join().expect("thread");
+    }
+
+    #[test]
+    fn split_config_round_trip_and_default() {
+        let include = SplitConfig::Include {
+            prefixes: vec!["203.0.113.0/24".parse().expect("prefix")],
+        };
+        let json = serde_json::to_string(&include).expect("serialize");
+        let back: SplitConfig = serde_json::from_str(&json).expect("deserialize");
+        match back {
+            SplitConfig::Include { prefixes } => {
+                assert_eq!(prefixes.len(), 1);
+                assert_eq!(prefixes[0].to_string(), "203.0.113.0/24");
+            }
+            other => panic!("unexpected mode: {other:?}"),
+        }
+
+        // A missing "split" field (older client) must default to Full.
+        let profile_json = serde_json::to_string(
+            &crate::profile::WireGuardProfile::new(
+                vec!["10.66.66.2/32".parse().expect("addr")],
+                vec!["10.66.66.1".parse().expect("dns")],
+                Some(1420),
+                None,
+                base64::engine::general_purpose::STANDARD.encode([1_u8; 32]),
+                crate::profile::PeerConfig::new(
+                    base64::engine::general_purpose::STANDARD.encode([2_u8; 32]),
+                    None,
+                    "192.0.2.10:51820".parse().expect("endpoint"),
+                    vec!["0.0.0.0/0".parse().expect("allowed")],
+                    None,
+                ),
+            )
+            .expect("profile"),
+        )
+        .expect("serialize profile");
+        let apply_json =
+            format!("{{\"command\":\"apply\",\"profile\":{profile_json},\"kill_switch\":false}}");
+        let request: Request = serde_json::from_str(&apply_json).expect("request");
+        match request {
+            Request::Apply { split, .. } => assert!(matches!(split, SplitConfig::Full)),
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn split_config_rejects_unknown_fields() {
+        assert!(serde_json::from_str::<SplitConfig>(
+            "{\"mode\":\"include\",\"prefixes\":[],\"extra\":1}"
+        )
+        .is_err());
+        assert!(serde_json::from_str::<SplitConfig>("{\"mode\":\"bogus\"}").is_err());
     }
 }

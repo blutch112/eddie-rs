@@ -104,5 +104,22 @@ pub static CATALOG: &[(&str, &str)] = &[
     // Automatic server selection (src/selector.rs).
     ("no usable server found for country '{0}'", "aucun serveur utilisable trouvé pour le pays « {0} »"),
     ("no usable server found in the manifest", "aucun serveur utilisable trouvé dans le manifest"),
+    // Split tunneling (src/cli.rs, src/main.rs).
+    (
+        "Split tunnel: route only these prefixes (comma-separated CIDRs or IPs) through the VPN; all other traffic including DNS stays on the direct connection",
+        "Tunnel divisé : ne router via le VPN que ces préfixes (CIDR ou IP séparés par des virgules) ; tout le reste, DNS inclus, reste sur la connexion directe",
+    ),
+    (
+        "Split tunnel: route everything through the VPN except these prefixes (comma-separated CIDRs or IPs), which stay on the direct connection",
+        "Tunnel divisé : router tout via le VPN sauf ces préfixes (CIDR ou IP séparés par des virgules), qui restent sur la connexion directe",
+    ),
+    (
+        "Split tunnel active: only {0} go through the VPN; all other traffic including DNS uses the direct connection.",
+        "Tunnel divisé actif : seuls {0} passent par le VPN ; tout le reste, DNS inclus, utilise la connexion directe.",
+    ),
+    (
+        "Split tunnel active: {0} use the direct connection; everything else goes through the VPN.",
+        "Tunnel divisé actif : {0} utilisent la connexion directe ; tout le reste passe par le VPN.",
+    ),
     // Completion installation (src/completions.rs).
 ];

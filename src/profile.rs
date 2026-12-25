@@ -19,6 +19,12 @@ use crate::{tr, trf};
 pub const WG_FW_MARK: u32 = 51_820;
 pub const ROUTE_TABLE: u32 = 51_820;
 pub const RULE_PRIORITY: u32 = 32_764;
+/// Priority of the split-tunnel exclusion rules (`to <prefix> lookup main`),
+/// consulted before the diversion rule so excluded prefixes stay direct.
+pub const EXCLUDE_RULE_PRIORITY: u32 = 32_763;
+/// Maximum number of user-supplied split-tunnel prefixes, enforced both by
+/// the client parser and authoritatively by the root helper.
+pub const MAX_SPLIT_PREFIXES: usize = 32;
 
 #[derive(Serialize, Deserialize)]
 pub struct WireGuardProfile {
@@ -129,6 +135,13 @@ impl WireGuardProfile {
     }
 
     pub fn to_wg_config(&self) -> String {
+        self.to_wg_config_for(&self.peer.allowed_ips)
+    }
+
+    /// Renders the wg-quick style configuration with an explicit AllowedIPs
+    /// list. The root helper uses this to apply a split-tunnel inclusion
+    /// list without mutating the validated profile it received.
+    pub fn to_wg_config_for(&self, allowed_ips: &[IpNet]) -> String {
         let mut output = format!("[Interface]\nPrivateKey = {}\n", self.private_key);
         if let Some(port) = self.listen_port {
             output.push_str(&format!("ListenPort = {port}\n"));
@@ -139,10 +152,7 @@ impl WireGuardProfile {
         if let Some(key) = &self.peer.preshared_key {
             output.push_str(&format!("PresharedKey = {key}\n"));
         }
-        output.push_str(&format!(
-            "AllowedIPs = {}\n",
-            join_networks(&self.peer.allowed_ips)
-        ));
+        output.push_str(&format!("AllowedIPs = {}\n", join_networks(allowed_ips)));
         output.push_str(&format!("Endpoint = {}\n", self.peer.endpoint));
         if let Some(keepalive) = self.peer.persistent_keepalive {
             output.push_str(&format!("PersistentKeepalive = {keepalive}\n"));
@@ -432,6 +442,30 @@ pub(crate) fn parse_network(item: &str) -> Result<IpNet> {
     Err(Error::Profile(trf!("invalid IP network '{0}'", item)))
 }
 
+/// Parses a comma-separated list of split-tunnel prefixes (CIDRs or plain
+/// IPs). Host bits are truncated to the canonical network address and
+/// duplicates are removed, so the root helper only ever renders canonical
+/// prefixes into routes, rules and nftables sets. The list is capped to
+/// keep the helper's work bounded; the helper re-enforces the same cap.
+pub fn parse_prefix_list(value: &str) -> Result<Vec<IpNet>> {
+    let items = split_list(value)?;
+    if items.len() > MAX_SPLIT_PREFIXES {
+        return Err(Error::Profile(trf!(
+            "too many split-tunnel prefixes ({0} > {1})",
+            items.len(),
+            MAX_SPLIT_PREFIXES
+        )));
+    }
+    let mut networks: Vec<IpNet> = Vec::new();
+    for item in items {
+        let network = parse_network(item)?.trunc();
+        if !networks.contains(&network) {
+            networks.push(network);
+        }
+    }
+    Ok(networks)
+}
+
 pub(crate) fn parse_ips(value: &str) -> Result<Vec<IpAddr>> {
     split_list(value)?
         .into_iter()
@@ -548,5 +582,33 @@ mod tests {
     #[test]
     fn reject_invalid_keys() {
         assert!(parse(&valid_profile().replace(&BASE64.encode([1_u8; 32]), "courte")).is_err());
+    }
+
+    #[test]
+    fn parse_prefix_list_truncates_dedupes_and_caps() {
+        // Plain IPs become host routes, host bits are truncated, duplicates
+        // collapse.
+        let list = parse_prefix_list("203.0.113.7, 198.51.100.0/24, 198.51.100.99/24, 2001:db8::1")
+            .expect("list");
+        assert_eq!(
+            list.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec!["203.0.113.7/32", "198.51.100.0/24", "2001:db8::1/128"]
+        );
+        assert!(parse_prefix_list("not-a-prefix").is_err());
+        assert!(parse_prefix_list("").is_err());
+        assert!(parse_prefix_list("10.0.0.0/8,").is_err());
+        let too_many = (0..MAX_SPLIT_PREFIXES + 1)
+            .map(|index| format!("10.{index}.0.0/16"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_prefix_list(&too_many).is_err());
+        let at_cap = (0..MAX_SPLIT_PREFIXES)
+            .map(|index| format!("10.{index}.0.0/16"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            parse_prefix_list(&at_cap).expect("at cap").len(),
+            MAX_SPLIT_PREFIXES
+        );
     }
 }

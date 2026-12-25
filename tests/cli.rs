@@ -124,3 +124,66 @@ fn helper_rejects_insecure_configuration() {
         .failure()
         .stderr(predicate::str::contains("must not be writable"));
 }
+
+#[test]
+fn connect_split_tunnel_options_are_validated_by_the_cli() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (content, _, _) = valid_profile();
+    let profile = write_profile(directory.path(), &content, 0o600);
+    let absent_socket = directory.path().join("absent.sock");
+
+    // Valid prefix lists parse (CIDRs, plain IPs, both families): the run
+    // reaches the helper socket, which is absent here.
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .arg("connect")
+        .arg("--profile")
+        .arg(&profile)
+        .args(["--only", "203.0.113.0/24,198.51.100.7,2001:db8::/32"])
+        .arg("--socket")
+        .arg(&absent_socket)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot connect"));
+
+    // Invalid prefixes are rejected at parse time.
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .args(["connect", "--only", "not-a-prefix"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("invalid IP network"));
+
+    // --only conflicts with --kill-switch, --keep-lan and --except.
+    for conflicting in [
+        vec!["connect", "--only", "203.0.113.0/24", "--kill-switch"],
+        vec!["connect", "--only", "203.0.113.0/24", "--keep-lan"],
+        vec![
+            "connect",
+            "--only",
+            "203.0.113.0/24",
+            "--except",
+            "198.51.100.0/24",
+        ],
+    ] {
+        Command::cargo_bin("eddie-rs")
+            .expect("binary")
+            .args(conflicting)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("cannot be used with"));
+    }
+
+    // --except accepts the combinations that --only refuses.
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .arg("connect")
+        .arg("--profile")
+        .arg(&profile)
+        .args(["--except", "192.168.1.0/24", "--kill-switch", "--keep-lan"])
+        .arg("--socket")
+        .arg(&absent_socket)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot connect"));
+}
