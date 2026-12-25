@@ -89,12 +89,7 @@ fi
 
 "${SUDO[@]}" install -m 0644 "${SERVICE_FILE}" /etc/systemd/system/eddie-rs-helper.service
 "${SUDO[@]}" systemctl daemon-reload
-"${SUDO[@]}" systemctl enable eddie-rs-helper.service
-# restart (not enable --now) so an upgrade also replaces a helper that is
-# already running: a stale in-memory helper would reject the new client's
-# requests. The persisted state file keeps an active tunnel manageable
-# across the restart.
-"${SUDO[@]}" systemctl restart eddie-rs-helper.service
+"${SUDO[@]}" systemctl enable --now eddie-rs-helper.service
 
 # --- 4. Shell completions ----------------------------------------------------
 # Pre-generated scripts committed in examples/completions/ (kept in sync with
