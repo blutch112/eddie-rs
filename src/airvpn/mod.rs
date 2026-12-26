@@ -30,6 +30,7 @@ pub use build::{build_profile, ConnectOptions, IpLayer, DEFAULT_PERSISTENT_KEEPA
 pub use cache::Cache;
 pub use config::{set_default_key, Config};
 pub use credentials::{read_credentials, write_credentials, Credentials};
+pub(crate) use files::{read_private_file, write_private_file};
 pub use manifest::{
     check_envelope, parse_manifest, parse_user, Manifest, Mode, Server, UserData, UserKey,
 };

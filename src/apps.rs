@@ -31,6 +31,10 @@ use crate::error::{Error, Result};
 use crate::profile::comm_key;
 use crate::{tr, trf};
 
+/// Size cap for selection files: they hold a handful of binary names, so
+/// 64 KiB is generous (issue #10 — protected reads are size-capped).
+const MAX_SELECTION_BYTES: usize = 64 * 1024;
+
 /// One installed application: display name and binary basename (the comm
 /// the kernel matches against).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -257,13 +261,22 @@ pub fn selection_path(config_path: &Path, kind: SelectionKind) -> PathBuf {
 }
 
 /// Loads the persisted selection (binary names). A missing file is an empty
-/// selection; an unreadable one is an error.
+/// selection; an unreadable one is an error. Reads go through the protected
+/// file primitive: `O_NOFOLLOW` (symlinked selection files are refused),
+/// owner and 0600 mode checks, size cap and parent-directory validation
+/// (issue #10).
 pub fn load_selection(path: &Path, kind: SelectionKind) -> Result<BTreeSet<String>> {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(e) => return Err(Error::Io(e)),
-    };
+    // Missing file is an empty selection. The existence check does not
+    // follow symlinks; an existing path is then read through the protected
+    // primitive, which re-validates everything on the opened descriptor.
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeSet::new());
+        }
+        Err(error) => return Err(Error::Io(error)),
+    }
+    let content = crate::airvpn::read_private_file(path, MAX_SELECTION_BYTES)?;
     let file: SelectionFile = toml::from_str(&content)
         .map_err(|e| Error::Config(trf!("invalid application selection file: {0}", e)))?;
     let names = match kind {
@@ -284,21 +297,14 @@ pub fn load_selection(path: &Path, kind: SelectionKind) -> Result<BTreeSet<Strin
     Ok(set)
 }
 
-/// Persists the selection atomically, mode 0600.
+/// Persists the selection atomically, mode 0600, through the protected write
+/// primitive: random `O_CREAT|O_EXCL|O_NOFOLLOW` temporary file, forced 0600,
+/// owner-checked, atomic rename, parent directory validated (issue #10).
 pub fn save_selection(
     path: &Path,
     selection: &BTreeSet<String>,
     kind: SelectionKind,
 ) -> Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt;
-    let parent = path.parent().ok_or_else(|| {
-        Error::Config(tr!("selection file parent directory missing").into_owned())
-    })?;
-    fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
     let mut content = String::from(kind.file_header());
     content.push('\n');
     content.push_str("# Binary names (process comm), one per line of the list.\n");
@@ -311,11 +317,7 @@ pub fn save_selection(
         content.push_str(&format!("{:?}", name));
     }
     content.push_str("]\n");
-    file.write_all(content.as_bytes())?;
-    file.flush()?;
-    file.persist(path)
-        .map_err(|e| Error::Config(trf!("cannot persist {0}: {1}", path.display(), e.error)))?;
-    Ok(())
+    crate::airvpn::write_private_file(path, content.as_bytes())
 }
 
 /// Interactive checkbox list. Requires a terminal on stdin; returns the
@@ -457,6 +459,34 @@ mod tests {
                 .expect("absent")
                 .is_empty());
         }
+    }
+
+    #[test]
+    fn symlinked_selection_file_is_refused() {
+        // Issue #10: reads go through O_NOFOLLOW — a symlinked selection
+        // file must be refused, not followed.
+        let directory = tempfile::tempdir().expect("tempdir");
+        let real = directory.path().join("real.toml");
+        let mut selection = BTreeSet::new();
+        selection.insert("firefox".to_string());
+        save_selection(&real, &selection, SelectionKind::Apps).expect("save");
+        let link = directory.path().join("apps.toml");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(load_selection(&link, SelectionKind::Apps).is_err());
+    }
+
+    #[test]
+    fn too_open_selection_file_is_refused() {
+        // Issue #10: the protected read refuses modes broader than 0600.
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("apps.toml");
+        let mut selection = BTreeSet::new();
+        selection.insert("firefox".to_string());
+        save_selection(&path, &selection, SelectionKind::Apps).expect("save");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
+        let error = load_selection(&path, SelectionKind::Apps).expect_err("0644 refused");
+        assert!(error.to_string().contains("chmod 600"));
     }
 
     #[test]
