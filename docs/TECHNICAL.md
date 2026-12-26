@@ -155,8 +155,10 @@ eddie-rs servers --refresh          # reload the manifest for display only
 ```
 
 `--refresh` never persists: only `login` writes the cache. In normal mode, a
-stale manifest (`next_update` exceeded) **blocks** `connect`; only
-`skip_connect_check = true` allows working offline with an old cache.
+stale manifest **blocks** `connect` — an exceeded `next_update` deadline as
+well as a missing, zero or negative value (no valid freshness deadline,
+issue #14); only `skip_connect_check = true` allows working offline with an
+old cache.
 
 ### `connect`
 
@@ -456,7 +458,8 @@ authenticity) and the HTTP channel allows denial of service.
 - `act=connect` **fail-closed**, with a required `<connect>` root, and the
   key cache is bound to the account;
 - manifest freshness is enforced (`next_update` blocks `connect` in normal
-  mode) and `force_reauth_ts` blocks profile generation;
+  mode, including a missing or non-positive deadline) and `force_reauth_ts`
+  blocks profile generation;
 - the client honestly identifies as `eddie-rs_<version>` in `software`.
 
 ## NetworkManager

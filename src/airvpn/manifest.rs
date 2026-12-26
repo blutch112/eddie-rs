@@ -122,9 +122,15 @@ impl Manifest {
 
     /// `next_update` is expressed in minutes, as in Eddie. The i128
     /// computation cannot overflow with i64 XML values.
+    ///
+    /// A missing, zero or negative `next_update` (an absent attribute parses
+    /// to the -1 default) means the manifest carries **no valid freshness
+    /// deadline**: it is treated as stale, so the default fail-closed
+    /// connect mode refuses the cache. Only the explicit `skip_connect_check`
+    /// configuration (the documented offline override) allows it through.
     pub fn is_stale(&self, now_unix: i64) -> bool {
         if self.next_update <= 0 {
-            return false;
+            return true;
         }
         let age = i128::from(now_unix) - i128::from(self.time);
         let limit = i128::from(self.next_update) * 60;
@@ -635,6 +641,17 @@ mod tests {
     }
 
     #[test]
+    fn missing_next_update_deadline_is_stale() {
+        // Issue #14: an absent next_update attribute parses to the -1 default
+        // and must be treated as stale (fail-closed), never as "never expires".
+        let xml = "<manifest time=\"1700000000\" force_reauth_ts=\"0\"></manifest>";
+        let manifest = parse_manifest(xml).expect("manifest");
+        assert_eq!(manifest.next_update, -1, "absent attribute default");
+        assert!(manifest.is_stale(1_700_000_000));
+        assert!(manifest.is_stale(i64::MAX));
+    }
+
+    #[test]
     fn reauth_and_staleness_detection() {
         let mut manifest = parse_manifest(&fixtures::manifest_xml()).expect("manifest");
         manifest.force_reauth_ts = 1_800_000_000;
@@ -646,8 +663,16 @@ mod tests {
         // next_update = 60 minutes, time = 1700000000.
         assert!(!manifest.is_stale(1_700_000_000 + 3599));
         assert!(manifest.is_stale(1_700_000_000 + 3601));
+        // Missing/invalid freshness deadline (issue #14): an absent attribute
+        // parses to the -1 default, and zero or negative values carry no valid
+        // deadline — always stale, so the fail-closed connect mode refuses
+        // the cache unless skip_connect_check is explicitly set.
         manifest.next_update = -1;
-        assert!(!manifest.is_stale(i64::MAX));
+        assert!(manifest.is_stale(i64::MAX));
+        manifest.next_update = 0;
+        assert!(manifest.is_stale(i64::MAX));
+        manifest.next_update = -3600;
+        assert!(manifest.is_stale(0));
 
         // Extreme values: no panic and no wrapping.
         manifest.next_update = i64::MAX;
