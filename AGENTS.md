@@ -107,3 +107,19 @@ counts in sync with behavior changes.
   build, tarball + `SHA256SUMS`, GitHub release).
 - Commits and issues are written in English. Do not commit or push unless
   explicitly asked.
+
+## Workflow (security audit recommendation)
+
+- **Every change to `main` must go through a dedicated branch and a pull
+  request.** Direct pushes to `main` are prohibited. `main` is protected:
+  required status checks (CI build, security invariants, cargo-audit,
+  gitleaks), pull request with one approving review for non-admin actors,
+  linear history, no force pushes, no branch deletion.
+- Branch names are descriptive (`fix/issue-<n>-<topic>`, `ci/<topic>`,
+  `docs/<topic>`). Reference the issue number in the pull request
+  description; security fixes are tracked in the GitHub issues.
+- Before opening a pull request, run the local gates and keep them green:
+  `cargo fmt`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test --all-targets`, `bash scripts/security-check.sh`, and
+  `bash scripts/podman-e2e.sh` when touching the helper, IPC, routing, DNS
+  or firewall. The reviewer merges the pull request; agents never merge.
