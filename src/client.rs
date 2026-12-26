@@ -33,12 +33,14 @@ impl Client {
         kill_switch: bool,
         keep_lan: bool,
         apps: Option<Vec<String>>,
+        split: Option<Vec<String>>,
     ) -> Result<String> {
         match self.send(Request::Apply {
             profile: Box::new(profile),
             kill_switch,
             keep_lan,
             apps,
+            split,
         })? {
             Response::Ok { message } => Ok(message),
             Response::Error { message, .. } => Err(Error::Helper(message)),

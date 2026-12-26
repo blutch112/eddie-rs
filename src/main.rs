@@ -11,6 +11,7 @@ use eddie_rs::airvpn::{
     self, AirVpnClient, Cache, Config, ConnectAuthorization, ConnectOptions, Credentials,
     HttpTransport, Manifest, UserData,
 };
+use eddie_rs::apps::SelectionKind;
 use eddie_rs::cli::build_cli;
 use eddie_rs::client::Client;
 use eddie_rs::error::{Error, Result};
@@ -62,9 +63,12 @@ fn run() -> Result<()> {
         Some(("connect", args)) => {
             let keep_lan = args.get_flag("keep-lan");
             let kill_switch = args.get_flag("kill-switch");
-            let apps = load_app_selection(&config_path, args.get_flag("apps"))?;
+            let apps =
+                load_app_selection(&config_path, args.get_flag("apps"), SelectionKind::Apps)?;
+            let split =
+                load_app_selection(&config_path, args.get_flag("split"), SelectionKind::Split)?;
             if let Some(path) = args.get_one::<PathBuf>("profile") {
-                command_connect_profile(&client, path, keep_lan, kill_switch, apps)
+                command_connect_profile(&client, path, keep_lan, kill_switch, apps, split)
             } else {
                 command_connect(
                     &config_path,
@@ -75,6 +79,7 @@ fn run() -> Result<()> {
                     keep_lan,
                     kill_switch,
                     apps,
+                    split,
                 )
             }
         }
@@ -92,14 +97,20 @@ fn run() -> Result<()> {
         }
         Some(("profiles", args)) => command_profiles(&config_path, args),
         Some(("account", _)) => command_account(&config_path),
-        Some(("apps", args)) => command_apps(&config_path, args),
+        Some(("apps", args)) => command_app_selection(&config_path, args, SelectionKind::Apps),
+        Some(("split", args)) => command_app_selection(&config_path, args, SelectionKind::Split),
         _ => unreachable!("subcommand_required is set"),
     }
 }
 
-/// Loads the application selection for `connect --apps`. Without the flag,
-/// returns `None` (full tunnel) without touching the selection file.
-fn load_app_selection(config_path: &Option<PathBuf>, enabled: bool) -> Result<Option<Vec<String>>> {
+/// Loads an application selection for `connect --apps` / `connect --split`.
+/// Without the flag, returns `None` (full tunnel) without touching the
+/// selection file.
+fn load_app_selection(
+    config_path: &Option<PathBuf>,
+    enabled: bool,
+    kind: SelectionKind,
+) -> Result<Option<Vec<String>>> {
     if !enabled {
         return Ok(None);
     }
@@ -109,12 +120,13 @@ fn load_app_selection(config_path: &Option<PathBuf>, enabled: bool) -> Result<Op
         .parent()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    let path = eddie_rs::apps::selection_path(&config_dir.join("airvpn.toml"));
-    let selection = eddie_rs::apps::load_selection(&path)?;
+    let path = eddie_rs::apps::selection_path(&config_dir.join("airvpn.toml"), kind);
+    let selection = eddie_rs::apps::load_selection(&path, kind)?;
     if selection.is_empty() {
-        return Err(Error::Config(
-            tr!("no application selected; run 'eddie-rs apps' to choose applications").into_owned(),
-        ));
+        return Err(Error::Config(trf!(
+            "no application selected; run '{0}' to choose applications",
+            kind.command()
+        )));
     }
     Ok(Some(selection.into_iter().collect()))
 }
@@ -539,6 +551,7 @@ fn command_connect(
     keep_lan: bool,
     kill_switch: bool,
     apps: Option<Vec<String>>,
+    split: Option<Vec<String>>,
 ) -> Result<()> {
     let ctx = load_connect_context(config_path)?;
 
@@ -606,7 +619,8 @@ fn command_connect(
 
     println!("{}", trf!("Generated profile: {0}", profile.summary()));
     let app_count = apps.as_ref().map(|list| list.len());
-    let message = helper.apply(profile, kill_switch, keep_lan, apps)?;
+    let split_count = split.as_ref().map(|list| list.len());
+    let message = helper.apply(profile, kill_switch, keep_lan, apps, split)?;
     println!("{}", eddie_rs::i18n::tr(&message));
     if keep_lan {
         println!(
@@ -629,6 +643,15 @@ fn command_connect(
             )
         );
     }
+    if let Some(count) = split_count {
+        println!(
+            "{}",
+            trf!(
+                "Inverse split tunnel active: {0} excluded application(s) keep the direct connection for their new connections (restart them if already running); all other traffic including DNS uses the VPN.",
+                count
+            )
+        );
+    }
     Ok(())
 }
 
@@ -638,10 +661,12 @@ fn command_connect_profile(
     keep_lan: bool,
     kill_switch: bool,
     apps: Option<Vec<String>>,
+    split: Option<Vec<String>>,
 ) -> Result<()> {
     let profile = profile::read_file(path)?;
     let app_count = apps.as_ref().map(|list| list.len());
-    let message = helper.apply(profile, kill_switch, keep_lan, apps)?;
+    let split_count = split.as_ref().map(|list| list.len());
+    let message = helper.apply(profile, kill_switch, keep_lan, apps, split)?;
     println!("{}", eddie_rs::i18n::tr(&message));
     if keep_lan {
         println!(
@@ -660,6 +685,15 @@ fn command_connect_profile(
             "{}",
             trf!(
                 "Application split tunnel active: {0} selected application(s) use the VPN for their new connections (restart them if already running); all other traffic including DNS uses the direct connection.",
+                count
+            )
+        );
+    }
+    if let Some(count) = split_count {
+        println!(
+            "{}",
+            trf!(
+                "Inverse split tunnel active: {0} excluded application(s) keep the direct connection for their new connections (restart them if already running); all other traffic including DNS uses the VPN.",
                 count
             )
         );
@@ -828,24 +862,29 @@ fn command_account(config_path: &Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// `eddie-rs apps` and its subcommands: inventory of installed applications
-/// and management of the VPN selection.
-fn command_apps(config_path: &Option<PathBuf>, args: &ArgMatches) -> Result<()> {
+/// `eddie-rs apps` / `eddie-rs split` and their subcommands: inventory of
+/// installed applications and management of the VPN selection (apps that
+/// use the VPN) or exclusion selection (apps that stay outside it).
+fn command_app_selection(
+    config_path: &Option<PathBuf>,
+    args: &ArgMatches,
+    kind: SelectionKind,
+) -> Result<()> {
     let config = load_config(config_path)?;
     let config_dir = config
         .credentials_file
         .parent()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    let path = eddie_rs::apps::selection_path(&config_dir.join("airvpn.toml"));
+    let path = eddie_rs::apps::selection_path(&config_dir.join("airvpn.toml"), kind);
     let entries = eddie_rs::apps::scan_installed();
-    let mut selection = eddie_rs::apps::load_selection(&path)?;
+    let mut selection = eddie_rs::apps::load_selection(&path, kind)?;
 
     match args.subcommand() {
         None => {
-            // Bare `eddie-rs apps`: interactive checkbox list.
-            selection = eddie_rs::apps::run_interactive(&entries, &selection)?;
-            eddie_rs::apps::save_selection(&path, &selection)?;
+            // Bare `eddie-rs apps` / `eddie-rs split`: interactive checkbox list.
+            selection = eddie_rs::apps::run_interactive(&entries, &selection, kind)?;
+            eddie_rs::apps::save_selection(&path, &selection, kind)?;
             println!(
                 "{}",
                 trf!(
@@ -856,7 +895,7 @@ fn command_apps(config_path: &Option<PathBuf>, args: &ArgMatches) -> Result<()> 
             );
         }
         Some(("list", _)) => {
-            print_apps_table(&entries, &selection);
+            print_apps_table(&entries, &selection, kind);
         }
         Some(("enable", sub)) => {
             let names: Vec<String> = sub
@@ -875,13 +914,14 @@ fn command_apps(config_path: &Option<PathBuf>, args: &ArgMatches) -> Result<()> 
                 }
                 if !known.contains(name.as_str()) {
                     return Err(Error::Config(trf!(
-                        "unknown application '{0}'; list installed ones with 'eddie-rs apps list'",
-                        name
+                        "unknown application '{0}'; list installed ones with '{1} list'",
+                        name,
+                        kind.command()
                     )));
                 }
                 selection.insert(name.clone());
             }
-            eddie_rs::apps::save_selection(&path, &selection)?;
+            eddie_rs::apps::save_selection(&path, &selection, kind)?;
             println!(
                 "{}",
                 trf!("Selection saved ({0} application(s)).", selection.len())
@@ -896,7 +936,7 @@ fn command_apps(config_path: &Option<PathBuf>, args: &ArgMatches) -> Result<()> 
             for name in &names {
                 selection.remove(name);
             }
-            eddie_rs::apps::save_selection(&path, &selection)?;
+            eddie_rs::apps::save_selection(&path, &selection, kind)?;
             println!(
                 "{}",
                 trf!("Selection saved ({0} application(s)).", selection.len())
@@ -904,7 +944,7 @@ fn command_apps(config_path: &Option<PathBuf>, args: &ArgMatches) -> Result<()> 
         }
         Some(("clear", _)) => {
             selection.clear();
-            eddie_rs::apps::save_selection(&path, &selection)?;
+            eddie_rs::apps::save_selection(&path, &selection, kind)?;
             println!("{}", tr!("Application selection cleared."));
         }
         _ => unreachable!("unknown apps subcommand"),
@@ -915,12 +955,13 @@ fn command_apps(config_path: &Option<PathBuf>, args: &ArgMatches) -> Result<()> 
 fn print_apps_table(
     entries: &[eddie_rs::apps::AppEntry],
     selection: &std::collections::BTreeSet<String>,
+    kind: SelectionKind,
 ) {
     let mut table = Table::new();
     table.load_preset(UTF8_FULL).set_header(vec![
         Cell::new(tr!("Application")),
         Cell::new(tr!("Binary (process name)")),
-        Cell::new(tr!("VPN")),
+        Cell::new(tr!(kind.table_column())),
     ]);
     for entry in entries {
         let selected = selection.contains(&entry.binary);
@@ -935,8 +976,14 @@ fn print_apps_table(
         ]);
     }
     println!("{table}");
-    println!(
-        "{}",
-        tr!("Use 'eddie-rs apps' for the interactive selection, 'eddie-rs apps enable <binary>' to select.")
-    );
+    match kind {
+        SelectionKind::Apps => println!(
+            "{}",
+            tr!("Use 'eddie-rs apps' for the interactive selection, 'eddie-rs apps enable <binary>' to select.")
+        ),
+        SelectionKind::Split => println!(
+            "{}",
+            tr!("Use 'eddie-rs split' for the interactive selection, 'eddie-rs split enable <binary>' to exclude.")
+        ),
+    }
 }

@@ -74,7 +74,11 @@ dedicated scenario connects with `--keep-lan --kill-switch` and checks the
 connected subnet handling. An application-mode scenario verifies that
 `connect --apps` fails closed and rolls back every resource where bpf(2) is
 unavailable (rootless container), and that an empty selection is refused
-client-side. The host network is not modified.
+client-side. A split-mode scenario verifies the same fail-closed rollback
+for `connect --split` (interface, exclude rules at priorities 32760/32761,
+diversion rule, `dns_nat` table, journaled state), the client-side refusal
+of an empty exclusion selection and the `--split`/`--apps` mutual
+exclusion. The host network is not modified.
 
 The binaries are produced in `target/release/`: `eddie-rs` and
 `eddie-rs-helper`. They are built for `x86_64-unknown-linux-musl` with
@@ -170,7 +174,9 @@ eddie-rs connect --profile ~/.config/eddie-rs.conf # local .conf profile
 Options: `--key <name>` (default: the `key` configuration setting, else
 `Default`, else the only available key; duplicated keys are refused),
 `--port <udp>` (default: first WireGuard mode of the manifest), `--keep-lan`,
-`--kill-switch`, `--apps` (conflicts with `--kill-switch` and `--keep-lan`).
+`--kill-switch`, `--apps` (conflicts with `--kill-switch`, `--keep-lan` and
+`--split`), `--split` (inverse split tunnel, conflicts with `--kill-switch`
+and `--apps`; `--keep-lan` remains allowed).
 `--profile` conflicts with the server argument.
 
 **Automatic selection.** With no argument, or with a 2-letter country code,
@@ -298,6 +304,78 @@ Limitations, by design:
   [SECURITY.md](../SECURITY.md);
 - requires kernel >= 5.8 with cgroup v2; the helper service carries
   `CAP_BPF` and `CAP_PERFMON` for this feature.
+
+## Inverse split tunneling (`split`, `connect --split`)
+
+The inverse of application mode: by default **all** traffic uses the tunnel;
+with `--split`, the applications selected with `eddie-rs split` keep the
+direct connection.
+
+```bash
+eddie-rs split                    # interactive checkbox list (requires a terminal)
+eddie-rs split list               # table: application, process name, Outside VPN yes/no
+eddie-rs split enable firefox chromium
+eddie-rs split disable chromium
+eddie-rs split clear
+eddie-rs connect --split          # everything through the VPN except the excluded apps
+```
+
+The exclusion selection is persisted in `split.toml` (key `excluded`, mode
+`0600`) next to `apps.toml`, with the same protections and validation.
+
+Mechanism:
+
+- On `connect --split`, the root helper loads the same **fixed,
+  hand-assembled eBPF program** as application mode, with a different mark
+  constant patched in: `SPLIT_FW_MARK` `0xca6e` (see `src/helper/ebpf.rs`)
+  instead of `0xca6d`. The mark is a constant chosen by the helper, never
+  user input; the program stays 19 fixed instructions.
+- Two policy rules per address family keep marked (excluded) traffic on the
+  direct connection, at priorities **before** the tunnel diversion rule
+  (32764):
+  - priority **32760**: `fwmark 0xca6e lookup main` — excluded traffic is
+    looked up in the main table (direct connection);
+  - priority **32761**: `fwmark 0xca6e unreachable` — **fail-closed
+    companion**: when the main-table lookup fails (no direct route), the
+    answer is `unreachable` instead of falling through to the tunnel
+    diversion rule. An excluded application can never leak into the VPN.
+- The tunnel diversion rule keeps its full-tunnel shape
+  (`not fwmark 0xca6c lookup 51820`): everything unmarked goes through the
+  tunnel, routes and DNS included (`resolvectl` with the `~.` domain, like
+  full-tunnel mode).
+- **Mark separation (crash safety)**: `0xca6e` is distinct from the
+  WireGuard interface mark `0xca6c` and from the application mark `0xca6d`.
+  A marking program left behind by a crashed helper is therefore inert in
+  every later mode: in full-tunnel mode the diversion rule
+  `not fwmark 0xca6c` still matches `0xca6e`-marked sockets and sends them
+  into the tunnel (no leak out of the VPN); the next app-mode or split-mode
+  attach replaces the stale program (`BPF_F_ALLOW_OVERRIDE`).
+- **DNS**: split mode is a full tunnel for everything else, so the
+  uplink-mode `dns_nat` redirect exists too — but its rules carry a
+  `meta mark != 0xca6e` guard in split mode: the direct DNS queries of
+  excluded applications are neither redirected into the tunnel nor
+  mis-routed (a redirected query would skip the tunnel table because of the
+  mark and leak towards the uplink gateway). On uplink-mode systems
+  (`resolv.conf` lists the real resolvers), excluded applications resolve
+  directly through the main table. On stub-resolver systems
+  (systemd-resolved, `127.0.0.53`), the excluded application queries the
+  loopback stub and the **shared** system resolver forwards the query
+  through the tunnel resolver: the DNS resolution of excluded applications
+  transits the VPN there (documented limitation, see
+  [SECURITY.md](../SECURITY.md)); only their IP traffic bypasses the tunnel.
+- Both exclude rules and the diversion rule are journaled in the root state
+  (one entry per family stands for the exclude pair) and removed on
+  `disconnect`; the eBPF program is detached like in application mode.
+- `--split` refuses `--kill-switch` (the Network Lock would block the direct
+  traffic of excluded applications) and `--apps` (mutually exclusive,
+  re-enforced helper-side); an empty selection is refused client-side;
+  `--keep-lan` remains allowed (LAN subnets stay outside the tunnel for the
+  tunneled traffic too).
+
+Limitations, by design (same as application mode): matching is on the
+process name (comm), only **new** sockets are marked (restart excluded
+applications after connecting), wrapper launchers may show a different
+name; requires kernel >= 5.8 with cgroup v2.
 
 ## Local WireGuard profiles
 

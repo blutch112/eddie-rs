@@ -43,6 +43,9 @@ _eddie__rs() {
             eddie__rs,servers)
                 cmd="eddie__subcmd__rs__subcmd__servers"
                 ;;
+            eddie__rs,split)
+                cmd="eddie__subcmd__rs__subcmd__split"
+                ;;
             eddie__rs,status)
                 cmd="eddie__subcmd__rs__subcmd__status"
                 ;;
@@ -106,6 +109,9 @@ _eddie__rs() {
             eddie__subcmd__rs__subcmd__help,servers)
                 cmd="eddie__subcmd__rs__subcmd__help__subcmd__servers"
                 ;;
+            eddie__subcmd__rs__subcmd__help,split)
+                cmd="eddie__subcmd__rs__subcmd__help__subcmd__split"
+                ;;
             eddie__subcmd__rs__subcmd__help,status)
                 cmd="eddie__subcmd__rs__subcmd__help__subcmd__status"
                 ;;
@@ -127,6 +133,18 @@ _eddie__rs() {
             eddie__subcmd__rs__subcmd__help__subcmd__profiles,default)
                 cmd="eddie__subcmd__rs__subcmd__help__subcmd__profiles__subcmd__default"
                 ;;
+            eddie__subcmd__rs__subcmd__help__subcmd__split,clear)
+                cmd="eddie__subcmd__rs__subcmd__help__subcmd__split__subcmd__clear"
+                ;;
+            eddie__subcmd__rs__subcmd__help__subcmd__split,disable)
+                cmd="eddie__subcmd__rs__subcmd__help__subcmd__split__subcmd__disable"
+                ;;
+            eddie__subcmd__rs__subcmd__help__subcmd__split,enable)
+                cmd="eddie__subcmd__rs__subcmd__help__subcmd__split__subcmd__enable"
+                ;;
+            eddie__subcmd__rs__subcmd__help__subcmd__split,list)
+                cmd="eddie__subcmd__rs__subcmd__help__subcmd__split__subcmd__list"
+                ;;
             eddie__subcmd__rs__subcmd__profiles,default)
                 cmd="eddie__subcmd__rs__subcmd__profiles__subcmd__default"
                 ;;
@@ -139,6 +157,36 @@ _eddie__rs() {
             eddie__subcmd__rs__subcmd__profiles__subcmd__help,help)
                 cmd="eddie__subcmd__rs__subcmd__profiles__subcmd__help__subcmd__help"
                 ;;
+            eddie__subcmd__rs__subcmd__split,clear)
+                cmd="eddie__subcmd__rs__subcmd__split__subcmd__clear"
+                ;;
+            eddie__subcmd__rs__subcmd__split,disable)
+                cmd="eddie__subcmd__rs__subcmd__split__subcmd__disable"
+                ;;
+            eddie__subcmd__rs__subcmd__split,enable)
+                cmd="eddie__subcmd__rs__subcmd__split__subcmd__enable"
+                ;;
+            eddie__subcmd__rs__subcmd__split,help)
+                cmd="eddie__subcmd__rs__subcmd__split__subcmd__help"
+                ;;
+            eddie__subcmd__rs__subcmd__split,list)
+                cmd="eddie__subcmd__rs__subcmd__split__subcmd__list"
+                ;;
+            eddie__subcmd__rs__subcmd__split__subcmd__help,clear)
+                cmd="eddie__subcmd__rs__subcmd__split__subcmd__help__subcmd__clear"
+                ;;
+            eddie__subcmd__rs__subcmd__split__subcmd__help,disable)
+                cmd="eddie__subcmd__rs__subcmd__split__subcmd__help__subcmd__disable"
+                ;;
+            eddie__subcmd__rs__subcmd__split__subcmd__help,enable)
+                cmd="eddie__subcmd__rs__subcmd__split__subcmd__help__subcmd__enable"
+                ;;
+            eddie__subcmd__rs__subcmd__split__subcmd__help,help)
+                cmd="eddie__subcmd__rs__subcmd__split__subcmd__help__subcmd__help"
+                ;;
+            eddie__subcmd__rs__subcmd__split__subcmd__help,list)
+                cmd="eddie__subcmd__rs__subcmd__split__subcmd__help__subcmd__list"
+                ;;
             *)
                 ;;
         esac
@@ -146,7 +194,7 @@ _eddie__rs() {
 
     case "${cmd}" in
         eddie__rs)
-            opts="-v -h -V --socket --config --verbose --log-file --help --version init login servers connect disconnect status validate profiles account apps help"
+            opts="-v -h -V --socket --config --verbose --log-file --help --version init login servers connect disconnect status validate profiles account apps split help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -412,7 +460,7 @@ _eddie__rs() {
             return 0
             ;;
         eddie__subcmd__rs__subcmd__connect)
-            opts="-p -v -h --profile --key --port --keep-lan --kill-switch --apps --socket --config --verbose --log-file --help"
+            opts="-p -v -h --profile --key --port --keep-lan --kill-switch --apps --split --socket --config --verbose --log-file --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -480,7 +528,7 @@ _eddie__rs() {
             return 0
             ;;
         eddie__subcmd__rs__subcmd__help)
-            opts="init login servers connect disconnect status validate profiles account apps help"
+            opts="init login servers connect disconnect status validate profiles account apps split help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -689,6 +737,76 @@ _eddie__rs() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        eddie__subcmd__rs__subcmd__help__subcmd__split)
+            opts="list enable disable clear"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__help__subcmd__split__subcmd__clear)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__help__subcmd__split__subcmd__disable)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__help__subcmd__split__subcmd__enable)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__help__subcmd__split__subcmd__list)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         eddie__subcmd__rs__subcmd__help__subcmd__status)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
@@ -886,6 +1004,220 @@ _eddie__rs() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --socket)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --config)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --log-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__split)
+            opts="-v -h --socket --config --verbose --log-file --help list enable disable clear help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --socket)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --config)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --log-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__split__subcmd__clear)
+            opts="-v -h --socket --config --verbose --log-file --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --socket)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --config)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --log-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__split__subcmd__disable)
+            opts="-v -h --socket --config --verbose --log-file --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --socket)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --config)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --log-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__split__subcmd__enable)
+            opts="-v -h --socket --config --verbose --log-file --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --socket)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --config)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --log-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__split__subcmd__help)
+            opts="list enable disable clear help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__split__subcmd__help__subcmd__clear)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__split__subcmd__help__subcmd__disable)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__split__subcmd__help__subcmd__enable)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__split__subcmd__help__subcmd__help)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__split__subcmd__help__subcmd__list)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        eddie__subcmd__rs__subcmd__split__subcmd__list)
+            opts="-v -h --socket --config --verbose --log-file --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
                 --socket)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0

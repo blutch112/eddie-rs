@@ -19,6 +19,15 @@ use crate::{tr, trf};
 pub const WG_FW_MARK: u32 = 51_820;
 pub const ROUTE_TABLE: u32 = 51_820;
 pub const RULE_PRIORITY: u32 = 32_764;
+/// Inverse split tunnel (`connect --split`): excluded applications are
+/// marked by the eBPF program and looked up in the main table at this
+/// priority, before the tunnel diversion rule ([`RULE_PRIORITY`]).
+pub const SPLIT_RULE_PRIORITY_MAIN: u32 = 32_760;
+/// Fail-closed companion of [`SPLIT_RULE_PRIORITY_MAIN`]: marked traffic
+/// whose main-table lookup fails is answered `unreachable` here instead of
+/// falling through to the tunnel diversion rule (no silent leak into the
+/// tunnel for an excluded application).
+pub const SPLIT_RULE_PRIORITY_UNREACHABLE: u32 = 32_761;
 /// Length of a kernel comm (including the terminating NUL): process names
 /// are matched on at most 15 characters.
 pub const COMM_LEN: usize = 16;

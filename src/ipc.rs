@@ -26,6 +26,13 @@ pub enum Request {
         /// eBPF marking program.
         #[serde(default)]
         apps: Option<Vec<String>>,
+        /// Inverse split tunneling (`connect --split`): `None` leaves the
+        /// mode unchanged, `Some(list)` keeps the sockets of the listed
+        /// process names (comm) on the direct connection while everything
+        /// else uses the tunnel. Mutually exclusive with `apps`; the root
+        /// helper re-validates the names exactly like for `apps`.
+        #[serde(default)]
+        split: Option<Vec<String>>,
     },
     Remove,
     Status,

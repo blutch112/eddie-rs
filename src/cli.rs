@@ -160,7 +160,16 @@ pub fn build_cli() -> Command {
                         .action(ArgAction::SetTrue)
                         .help(tr!("Application split tunnel: only the applications selected with 'eddie-rs apps' use the VPN (their new connections); all other traffic including DNS stays direct").into_owned())
                         .conflicts_with("kill-switch")
-                        .conflicts_with("keep-lan"),
+                        .conflicts_with("keep-lan")
+                        .conflicts_with("split"),
+                )
+                .arg(
+                    Arg::new("split")
+                        .long("split")
+                        .action(ArgAction::SetTrue)
+                        .help(tr!("Inverse split tunnel: all traffic uses the VPN except the applications selected with 'eddie-rs split', which keep the direct connection (their new connections); DNS goes through the tunnel").into_owned())
+                        .conflicts_with("kill-switch")
+                        .conflicts_with("apps"),
                 ),
         )
         .subcommand(
@@ -236,6 +245,38 @@ pub fn build_cli() -> Command {
                 .subcommand(
                     Command::new("clear")
                         .about(tr!("Empty the VPN application selection").into_owned()),
+                ),
+        )
+        .subcommand(
+            Command::new("split")
+                .about(tr!("List installed applications and select which ones stay outside the VPN (interactive checkboxes)").into_owned())
+                .subcommand(
+                    Command::new("list")
+                        .about(tr!("Print the application list with the current exclusion selection").into_owned()),
+                )
+                .subcommand(
+                    Command::new("enable")
+                        .about(tr!("Select applications (binary names) to keep outside the VPN").into_owned())
+                        .arg(
+                            Arg::new("names")
+                                .help(tr!("Application binary names, as shown by 'eddie-rs split list'").into_owned())
+                                .required(true)
+                                .num_args(1..),
+                        ),
+                )
+                .subcommand(
+                    Command::new("disable")
+                        .about(tr!("Remove applications from the exclusion selection").into_owned())
+                        .arg(
+                            Arg::new("names")
+                                .help(tr!("Application binary names, as shown by 'eddie-rs split list'").into_owned())
+                                .required(true)
+                                .num_args(1..),
+                        ),
+                )
+                .subcommand(
+                    Command::new("clear")
+                        .about(tr!("Empty the VPN exclusion selection").into_owned()),
                 ),
         )
 }

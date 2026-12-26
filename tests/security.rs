@@ -154,3 +154,37 @@ fn logs_never_contain_key_material() {
         "the log file must stay private"
     );
 }
+
+#[test]
+fn split_mark_is_distinct_from_wireguard_and_application_marks() {
+    // Security invariant of the inverse split tunnel: the mark set on the
+    // sockets of excluded applications must stay distinct from the
+    // WireGuard interface mark and from the application-mode mark, so a
+    // marking program left behind by a crashed helper is inert in every
+    // other mode (the full-tunnel diversion rule `not fwmark 0xca6c`
+    // still sends 0xca6e-marked traffic into the tunnel).
+    use eddie_rs::helper::ebpf::{APP_FW_MARK, SPLIT_FW_MARK};
+    use eddie_rs::profile::WG_FW_MARK;
+    const {
+        assert!(SPLIT_FW_MARK != WG_FW_MARK);
+        assert!(SPLIT_FW_MARK != APP_FW_MARK);
+        assert!(APP_FW_MARK != WG_FW_MARK);
+    }
+}
+
+#[test]
+fn split_rule_priorities_stay_ordered_before_the_diversion_rule() {
+    // The exclude rules must be evaluated before the tunnel diversion
+    // rule, and the fail-closed unreachable companion after the main
+    // lookup but still before the diversion.
+    use eddie_rs::profile::{
+        RULE_PRIORITY, SPLIT_RULE_PRIORITY_MAIN, SPLIT_RULE_PRIORITY_UNREACHABLE,
+    };
+    const {
+        assert!(SPLIT_RULE_PRIORITY_MAIN < SPLIT_RULE_PRIORITY_UNREACHABLE);
+        assert!(SPLIT_RULE_PRIORITY_UNREACHABLE < RULE_PRIORITY);
+        // All of them after the local table (priority 0), which must keep
+        // winning for loopback resolvers.
+        assert!(SPLIT_RULE_PRIORITY_MAIN > 0);
+    }
+}

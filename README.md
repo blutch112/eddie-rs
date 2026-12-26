@@ -23,6 +23,7 @@ A modern rewrite of [Eddie](https://github.com/AirVPN/Eddie), **WireGuard only**
 - **Keep your LAN reachable** while connected (`--keep-lan`)
 - **Kill switch**: block everything outside the VPN (`--kill-switch`)
 - **Per-application VPN**: only the apps you choose use the tunnel (`eddie-rs apps`)
+- **Inverse split tunnel**: everything uses the VPN except the apps you exclude (`eddie-rs split`)
 - Shell completions for **bash, zsh and fish**, installed automatically
 - Interface in **English and French**, detected from your system language
 - Also works with your own WireGuard `.conf` profiles (any provider)
@@ -31,8 +32,8 @@ A modern rewrite of [Eddie](https://github.com/AirVPN/Eddie), **WireGuard only**
 
 Linux with WireGuard in the kernel. The installer checks for the needed tools
 (`ip`, `resolvectl`, `wg`) and tells you exactly what to install with your
-package manager if something is missing. Per-application VPN needs a recent
-kernel (>= 5.8).
+package manager if something is missing. Per-application VPN and inverse
+split tunnel need a recent kernel (>= 5.8).
 
 ## Installation
 
@@ -82,6 +83,7 @@ eddie-rs disconnect            # restore your normal network
 | `eddie-rs profiles [default name]` | List your account keys, choose the default one |
 | `eddie-rs account` | Show your subscription info (never any private key) |
 | `eddie-rs apps` | Choose which applications use the VPN |
+| `eddie-rs split` | Choose which applications stay outside the VPN |
 | `eddie-rs validate --profile file.conf` | Check a profile without connecting |
 
 ## Options in practice
@@ -97,6 +99,15 @@ DHCP — test it first and keep a way to recover.
 Pick the applications from a checkbox list; everything else keeps using your
 normal connection. Restart the apps after connecting. Cannot be combined with
 `--kill-switch` or `--keep-lan`.
+
+**Everything through the VPN except some applications** — `eddie-rs split` then `eddie-rs connect --split`
+The inverse mode: all traffic goes through the tunnel, except the excluded
+applications which keep your normal connection. Restart the apps after
+connecting. Cannot be combined with `--kill-switch` or `--apps`; `--keep-lan`
+remains allowed. Note: on systems using the systemd-resolved stub resolver,
+the DNS resolution of excluded applications still goes through the tunnel
+resolver (the system resolver is shared) — only their IP traffic bypasses
+the VPN. See [SECURITY.md](SECURITY.md) for the full model.
 
 ## Learn more
 

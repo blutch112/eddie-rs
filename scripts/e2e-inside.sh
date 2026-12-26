@@ -237,4 +237,56 @@ fi
 grep -q "no application selected" /tmp/eddie-rs-e2e-empty.err || fail_with_logs
 rm -f /tmp/eddie-rs-e2e-empty.err
 
+# --- split-mode scenario: bpf(2) is refused in this rootless container, so
+# connect --split must fail closed and roll back every resource it created
+# (interface, exclude rules, diversion rule, dns_nat table, journaled
+# state) ---
+printf 'excluded = ["vpnapp"]\n' >/tmp/eddie-rs-e2e-client/split.toml
+if ./target/debug/eddie-rs --config /tmp/eddie-rs-e2e-client/airvpn.toml --socket "${SOCKET}" \
+    connect --profile /tmp/eddie-rs-e2e.conf --split; then
+    echo "split-mode connect unexpectedly succeeded while bpf is unavailable" >&2
+    fail_with_logs
+fi
+if ip link show dev eddie-rs0 >/dev/null 2>&1; then
+    echo "Interface still exists after failed split-mode connect" >&2
+    fail_with_logs
+fi
+for pref in 32760 32761 32764; do
+    if ip rule show pref "${pref}" | grep -q . || ip -6 rule show pref "${pref}" | grep -q .; then
+        echo "Policy routing rule (pref ${pref}) still exists after failed split-mode connect" >&2
+        fail_with_logs
+    fi
+done
+if [[ -e /run/eddie-rs/state.json ]]; then
+    echo "Root state still exists after failed split-mode connect" >&2
+    fail_with_logs
+fi
+if ip route show table 51820 | grep -q . || ip -6 route show table 51820 | grep -q .; then
+    echo "Dedicated table still has routes after failed split-mode connect" >&2
+    fail_with_logs
+fi
+# Split mode builds the dns_nat table on uplink-mode resolv.conf (unlike
+# application mode): the rollback must have removed it too.
+if nft list table inet eddie_rs >/dev/null 2>&1; then
+    echo "nftables table still exists after failed split-mode connect" >&2
+    fail_with_logs
+fi
+cmp -s /etc/resolv.conf /tmp/eddie-rs-e2e-resolv.fixture || fail_with_logs
+# An empty exclusion selection is refused client-side before anything
+# reaches the helper.
+printf 'excluded = []\n' >/tmp/eddie-rs-e2e-client/split.toml
+if ./target/debug/eddie-rs --config /tmp/eddie-rs-e2e-client/airvpn.toml --socket "${SOCKET}" \
+    connect --profile /tmp/eddie-rs-e2e.conf --split 2>/tmp/eddie-rs-e2e-empty.err; then
+    echo "split-mode connect unexpectedly succeeded with an empty selection" >&2
+    fail_with_logs
+fi
+grep -q "no application selected" /tmp/eddie-rs-e2e-empty.err || fail_with_logs
+rm -f /tmp/eddie-rs-e2e-empty.err
+# --split and --apps are mutually exclusive at the CLI level.
+if ./target/debug/eddie-rs --config /tmp/eddie-rs-e2e-client/airvpn.toml --socket "${SOCKET}" \
+    connect --profile /tmp/eddie-rs-e2e.conf --split --apps 2>/dev/null; then
+    echo "connect --split --apps unexpectedly accepted" >&2
+    fail_with_logs
+fi
+
 echo "E2E WireGuard/helper/DNS/nftables : OK"

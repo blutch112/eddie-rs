@@ -12,9 +12,12 @@ use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
-use crate::helper::ebpf::{BpfAttachment, BpfOps, SysBpf, APP_FW_MARK, MAX_APPS};
+use crate::helper::ebpf::{BpfAttachment, BpfOps, SysBpf, APP_FW_MARK, MAX_APPS, SPLIT_FW_MARK};
 use crate::helper::system::{current_uid, CommandOutput, CommandRunner, MemoryFile, Program};
-use crate::profile::{comm_key, WireGuardProfile, COMM_LEN, ROUTE_TABLE, RULE_PRIORITY};
+use crate::profile::{
+    comm_key, WireGuardProfile, COMM_LEN, ROUTE_TABLE, RULE_PRIORITY, SPLIT_RULE_PRIORITY_MAIN,
+    SPLIT_RULE_PRIORITY_UNREACHABLE,
+};
 use crate::INTERFACE_NAME;
 use crate::{tr, trf};
 
@@ -84,35 +87,29 @@ struct RuleState {
     /// reconstructs the exact delete command.
     #[serde(default)]
     app_mark: bool,
+    /// Inverse split mode (`connect --split`): this entry stands for the
+    /// excluded-application rule pair of the family — `fwmark 0xca6e lookup
+    /// main` at priority 32760 plus the fail-closed `fwmark 0xca6e
+    /// unreachable` at priority 32761. Cleanup deletes both. Mutually
+    /// exclusive with `app_mark`.
+    #[serde(default)]
+    split: bool,
 }
 
-/// Validated application split-tunneling selection. The client only states
-/// an intent (process names); the root helper re-validates every name before
-/// arming the eBPF marking program.
-struct ValidatedApps {
+/// Validated application selection for one marking mode. The client only
+/// states an intent (process names); the root helper re-validates every
+/// name before arming the eBPF marking program.
+struct ValidatedSelection {
     comms: Vec<[u8; COMM_LEN]>,
 }
 
-impl ValidatedApps {
-    fn new(apps: &Option<Vec<String>>, kill_switch: bool, keep_lan: bool) -> Result<Option<Self>> {
-        let Some(names) = apps else {
-            return Ok(None);
-        };
-        if kill_switch {
-            return Err(Error::Helper(
-                tr!("--apps cannot be combined with --kill-switch: the Network Lock would block the direct traffic of unselected applications").into_owned(),
-            ));
-        }
-        if keep_lan {
-            return Err(Error::Helper(
-                tr!("--apps cannot be combined with --keep-lan: unselected applications already use the direct connection").into_owned(),
-            ));
-        }
+impl ValidatedSelection {
+    fn new(names: &[String], command_hint: &str) -> Result<Self> {
         if names.is_empty() {
-            return Err(Error::Helper(
-                tr!("the application list is empty; select applications with 'eddie-rs apps'")
-                    .into_owned(),
-            ));
+            return Err(Error::Helper(trf!(
+                "the application list is empty; select applications with '{0}'",
+                command_hint
+            )));
         }
         if names.len() > MAX_APPS {
             return Err(Error::Helper(trf!(
@@ -134,7 +131,66 @@ impl ValidatedApps {
                 comms.push(key);
             }
         }
-        Ok(Some(Self { comms }))
+        Ok(Self { comms })
+    }
+}
+
+/// The tunnel mode requested by the client, validated helper-side. The
+/// client is unprivileged: every refusal is re-enforced here before any
+/// system call.
+enum TunnelMode {
+    /// Full tunnel: all traffic through the VPN.
+    Full,
+    /// `connect --apps`: only the selected applications use the VPN.
+    Apps(ValidatedSelection),
+    /// `connect --split`: all traffic uses the VPN except the excluded
+    /// applications, which stay on the direct connection.
+    Split(ValidatedSelection),
+}
+
+impl TunnelMode {
+    fn new(
+        apps: &Option<Vec<String>>,
+        split: &Option<Vec<String>>,
+        kill_switch: bool,
+        keep_lan: bool,
+    ) -> Result<Self> {
+        if apps.is_some() && split.is_some() {
+            return Err(Error::Helper(
+                tr!("--apps and --split are mutually exclusive").into_owned(),
+            ));
+        }
+        if let Some(names) = apps {
+            if kill_switch {
+                return Err(Error::Helper(
+                    tr!("--apps cannot be combined with --kill-switch: the Network Lock would block the direct traffic of unselected applications").into_owned(),
+                ));
+            }
+            if keep_lan {
+                return Err(Error::Helper(
+                    tr!("--apps cannot be combined with --keep-lan: unselected applications already use the direct connection").into_owned(),
+                ));
+            }
+            return Ok(Self::Apps(ValidatedSelection::new(names, "eddie-rs apps")?));
+        }
+        if let Some(names) = split {
+            if kill_switch {
+                return Err(Error::Helper(
+                    tr!("--split cannot be combined with --kill-switch: the Network Lock would block the direct traffic of excluded applications").into_owned(),
+                ));
+            }
+            // --keep-lan remains meaningful in split mode: the LAN subnets
+            // stay outside the tunnel for the tunneled traffic too.
+            return Ok(Self::Split(ValidatedSelection::new(
+                names,
+                "eddie-rs split",
+            )?));
+        }
+        Ok(Self::Full)
+    }
+
+    fn is_split(&self) -> bool {
+        matches!(self, Self::Split(_))
     }
 }
 
@@ -191,7 +247,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
     }
 
     pub fn apply(&self, profile: &WireGuardProfile, kill_switch: bool) -> Result<String> {
-        self.apply_with_options(profile, kill_switch, false, &None)
+        self.apply_with_options(profile, kill_switch, false, &None, &None)
     }
 
     pub fn apply_with_options(
@@ -200,21 +256,22 @@ impl<R: CommandRunner> WireGuardManager<R> {
         kill_switch: bool,
         keep_lan: bool,
         apps: &Option<Vec<String>>,
+        split: &Option<Vec<String>>,
     ) -> Result<String> {
         profile.validate()?;
-        let apps = ValidatedApps::new(apps, kill_switch, keep_lan)?;
+        let mode = TunnelMode::new(apps, split, kill_switch, keep_lan)?;
         if self.read_state()?.is_some() {
             return Err(Error::Helper(
                 tr!("a tunnel is already registered; disconnect is required before any new application")
                     .into_owned(),
             ));
         }
-        self.preflight(kill_switch)?;
+        self.preflight(kill_switch, mode.is_split())?;
 
         let mut state = ActiveState::default();
         self.write_state(Some(&state))?;
         let result = self
-            .apply_inner(profile, kill_switch, keep_lan, apps.as_ref(), &mut state)
+            .apply_inner(profile, kill_switch, keep_lan, &mode, &mut state)
             .and_then(|_| {
                 state.degraded = false;
                 self.write_state(Some(&state))
@@ -346,7 +403,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
         profile: &WireGuardProfile,
         kill_switch: bool,
         keep_lan: bool,
-        apps: Option<&ValidatedApps>,
+        mode: &TunnelMode,
         state: &mut ActiveState,
     ) -> Result<()> {
         // Discovered by the root helper before any firewall or route change.
@@ -355,15 +412,16 @@ impl<R: CommandRunner> WireGuardManager<R> {
         } else {
             Vec::new()
         };
-        // Full-tunnel mode only: applications reading resolv.conf(5)
-        // directly query the uplink DNS servers, which the diversion rule
-        // sends into the tunnel where they never answer. Redirect those
-        // queries to the tunnel DNS servers (see configure_nftables).
-        // Application mode keeps DNS on the direct connection by design.
-        let uplink_dns = if apps.is_none() {
-            self.discover_dns_servers()
-        } else {
+        // Full-tunnel and split modes only: applications reading
+        // resolv.conf(5) directly query the uplink DNS servers, which the
+        // diversion rule sends into the tunnel where they never answer.
+        // Redirect those queries to the tunnel DNS servers (see
+        // configure_nftables). Application mode keeps DNS on the direct
+        // connection by design.
+        let uplink_dns = if matches!(mode, TunnelMode::Apps(_)) {
             Vec::new()
+        } else {
+            self.discover_dns_servers()
         };
         if kill_switch || !uplink_dns.is_empty() {
             if self.nft_table_exists()? {
@@ -374,7 +432,13 @@ impl<R: CommandRunner> WireGuardManager<R> {
             }
             state.firewall = true;
             self.write_state(Some(state))?;
-            self.configure_nftables(profile, &lan_routes, kill_switch, &uplink_dns)?;
+            self.configure_nftables(
+                profile,
+                &lan_routes,
+                kill_switch,
+                &uplink_dns,
+                mode.is_split(),
+            )?;
         }
 
         state.interface_created = true;
@@ -422,40 +486,65 @@ impl<R: CommandRunner> WireGuardManager<R> {
             Program::Ip,
             &strings(&["link", "set", "dev", INTERFACE_NAME, "up"]),
         )?;
-        self.configure_routes(profile, &lan_routes, apps.is_some(), state)?;
+        self.configure_routes(profile, &lan_routes, mode, state)?;
         if keep_lan {
             self.configure_lan_routes(&lan_routes, state)?;
         }
-        if let Some(apps) = apps {
-            // Keep the uplink DNS servers reachable directly for marked
-            // processes: their queries would otherwise be diverted into
-            // the tunnel, where the direct resolver is unreachable.
-            self.configure_dns_pins(state)?;
-            // Application mode: arm the eBPF marking program last, after the
-            // tunnel routes exist, so intermediate states fail closed towards
-            // the tunnel. DNS is deliberately left on the direct connection:
-            // the system resolver is not a selected application.
-            // The flag is journaled before the attach so a helper crash leaves
-            // a recorded state; a gracefully returned attach error means no
-            // program was attached (attach is the last fallible step), so the
-            // flag is cleared again to let the rollback skip the detach — a
-            // detach failure must never block the rest of the cleanup.
-            state.ebpf = true;
-            self.write_state(Some(state))?;
-            match self.bpf.attach_apps(&apps.comms) {
-                Ok(attachment) => {
-                    *self.attachment.lock().map_err(|_| {
-                        Error::Helper(tr!("application marking lock poisoned").into_owned())
-                    })? = Some(attachment);
-                }
-                Err(error) => {
-                    state.ebpf = false;
-                    self.write_state(Some(state))?;
-                    return Err(error);
-                }
+        match mode {
+            TunnelMode::Apps(selection) => {
+                // Keep the uplink DNS servers reachable directly for marked
+                // processes: their queries would otherwise be diverted into
+                // the tunnel, where the direct resolver is unreachable.
+                self.configure_dns_pins(state)?;
+                // Application mode: arm the eBPF marking program last, after
+                // the tunnel routes exist, so intermediate states fail closed
+                // towards the tunnel. DNS is deliberately left on the direct
+                // connection: the system resolver is not a selected
+                // application.
+                self.arm_marking(&selection.comms, APP_FW_MARK, state)?;
             }
-        } else {
-            self.configure_dns(profile, state)?;
+            TunnelMode::Split(selection) => {
+                // Split mode is a full tunnel for everything else: the DNS
+                // of the tunnel applies to all resolution through the system
+                // resolver, like in full-tunnel mode.
+                self.configure_dns(profile, state)?;
+                // Arm the eBPF marking program last, after the exclude rules
+                // and the tunnel routes exist, so intermediate states fail
+                // closed towards the tunnel.
+                self.arm_marking(&selection.comms, SPLIT_FW_MARK, state)?;
+            }
+            TunnelMode::Full => {
+                self.configure_dns(profile, state)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Arms the eBPF marking program for the current session. The flag is
+    /// journaled before the attach so a helper crash leaves a recorded
+    /// state; a gracefully returned attach error means no program was
+    /// attached (attach is the last fallible step), so the flag is cleared
+    /// again to let the rollback skip the detach — a detach failure must
+    /// never block the rest of the cleanup.
+    fn arm_marking(
+        &self,
+        comms: &[[u8; COMM_LEN]],
+        mark: u32,
+        state: &mut ActiveState,
+    ) -> Result<()> {
+        state.ebpf = true;
+        self.write_state(Some(state))?;
+        match self.bpf.attach_marking(comms, mark) {
+            Ok(attachment) => {
+                *self.attachment.lock().map_err(|_| {
+                    Error::Helper(tr!("application marking lock poisoned").into_owned())
+                })? = Some(attachment);
+            }
+            Err(error) => {
+                state.ebpf = false;
+                self.write_state(Some(state))?;
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -464,7 +553,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
         &self,
         profile: &WireGuardProfile,
         lan_routes: &[LanRoute],
-        app_mark: bool,
+        mode: &TunnelMode,
         state: &mut ActiveState,
     ) -> Result<()> {
         for ipv6 in [false, true] {
@@ -473,16 +562,37 @@ impl<R: CommandRunner> WireGuardManager<R> {
                 .allowed_ips
                 .iter()
                 .any(|network| network.addr().is_ipv6() == ipv6);
-            if needed {
-                state.rules.push(RuleState { ipv6, app_mark });
-                self.write_state(Some(state))?;
-                let args = if app_mark {
-                    app_rule_args(ipv6, "add")
-                } else {
-                    policy_rule_args(ipv6, "add")
-                };
-                self.run_checked(Program::Ip, &args)?;
+            if !needed {
+                continue;
             }
+            if mode.is_split() {
+                // Inverse split tunnel: excluded applications (mark
+                // 0xca6e) are looked up in the main table at a higher
+                // priority than the tunnel diversion rule, with a
+                // fail-closed `unreachable` companion so a failed
+                // main-table lookup never falls through into the tunnel.
+                // One journaled entry stands for the pair.
+                state.rules.push(RuleState {
+                    ipv6,
+                    app_mark: false,
+                    split: true,
+                });
+                self.write_state(Some(state))?;
+                self.run_checked(Program::Ip, &split_main_rule_args(ipv6, "add"))?;
+                self.run_checked(Program::Ip, &split_unreachable_rule_args(ipv6, "add"))?;
+            }
+            state.rules.push(RuleState {
+                ipv6,
+                app_mark: matches!(mode, TunnelMode::Apps(_)),
+                split: false,
+            });
+            self.write_state(Some(state))?;
+            let args = if matches!(mode, TunnelMode::Apps(_)) {
+                app_rule_args(ipv6, "add")
+            } else {
+                policy_rule_args(ipv6, "add")
+            };
+            self.run_checked(Program::Ip, &args)?;
         }
 
         for network in &profile.peer.allowed_ips {
@@ -671,14 +781,19 @@ impl<R: CommandRunner> WireGuardManager<R> {
     /// Builds the nftables table in a single atomic transaction:
     /// - the Network Lock filter chain (kill-switch only): policy drop, with
     ///   loopback, tunnel, WireGuard endpoint and preserved LAN allowed;
-    /// - the dns_nat chain (full-tunnel mode with uplink-mode resolv.conf
-    ///   only): redirects DNS queries addressed to the uplink resolvers to
-    ///   the tunnel DNS servers. Applications reading resolv.conf(5)
-    ///   directly would otherwise send those queries into the tunnel, where
-    ///   the uplink resolvers never answer. The redirect keeps DNS inside
-    ///   the tunnel (no leak to the uplink resolver) and modifies no file,
-    ///   so the helper sandbox (ProtectSystem=strict) stays intact. conntrack
-    ///   rewrites the replies back to the original resolver address.
+    /// - the dns_nat chain (full-tunnel and split modes with uplink-mode
+    ///   resolv.conf only): redirects DNS queries addressed to the uplink
+    ///   resolvers to the tunnel DNS servers. Applications reading
+    ///   resolv.conf(5) directly would otherwise send those queries into the
+    ///   tunnel, where the uplink resolvers never answer. The redirect keeps
+    ///   DNS inside the tunnel (no leak to the uplink resolver) and modifies
+    ///   no file, so the helper sandbox (ProtectSystem=strict) stays intact.
+    ///   conntrack rewrites the replies back to the original resolver address.
+    ///   In split mode the redirect carries a `meta mark != 0xca6e` guard:
+    ///   the sockets of excluded applications keep their mark, and their
+    ///   direct DNS queries must neither be redirected into the tunnel nor
+    ///   mis-routed (a redirected query would skip the tunnel table because
+    ///   of the mark and leak towards the uplink gateway).
     ///
     /// All addresses come from the validated profile or from the
     /// trust-checked resolv.conf parse: they are inert rule data.
@@ -688,6 +803,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
         lan_routes: &[LanRoute],
         kill_switch: bool,
         uplink_dns: &[IpAddr],
+        split: bool,
     ) -> Result<()> {
         // One tunnel DNS server per address family for the redirect.
         let tunnel_dns_v4 = profile.dns.iter().find(|ip| ip.is_ipv4());
@@ -704,9 +820,16 @@ impl<R: CommandRunner> WireGuardManager<R> {
                 // rather than redirecting them to a wrong-family address.
                 continue;
             };
+            // In split mode, never redirect the queries of excluded
+            // applications (mark 0xca6e): they resolve directly.
+            let mark_guard = if split {
+                format!(" meta mark != {SPLIT_FW_MARK:#x}")
+            } else {
+                String::new()
+            };
             for protocol in ["udp", "tcp"] {
                 nat_rules.push_str(&format!(
-                    "  {family} daddr {server} {protocol} dport 53 dnat to {tunnel_dns}\n"
+                    "  {family} daddr {server}{mark_guard} {protocol} dport 53 dnat to {tunnel_dns}\n"
                 ));
             }
         }
@@ -749,16 +872,41 @@ impl<R: CommandRunner> WireGuardManager<R> {
         self.run_checked_input(Program::Nft, &strings(&["-f", "-"]), ruleset.as_bytes())
     }
 
-    fn preflight(&self, kill_switch: bool) -> Result<()> {
+    fn preflight(&self, kill_switch: bool, split: bool) -> Result<()> {
         if self.interface_exists()? {
             return Err(Error::Helper(trf!(
                 "interface {0} already exists; refusing to replace an unregistered resource",
                 INTERFACE_NAME
             )));
         }
+        let mut rule_preferences = vec![RULE_PRIORITY];
+        if split {
+            // The inverse split tunnel adds its exclude rules at dedicated
+            // priorities; they must be free like the diversion priority.
+            rule_preferences.push(SPLIT_RULE_PRIORITY_MAIN);
+            rule_preferences.push(SPLIT_RULE_PRIORITY_UNREACHABLE);
+        }
+        for preference in rule_preferences {
+            for args in [
+                strings(&["rule", "show", "pref", &preference.to_string()]),
+                strings(&["-6", "rule", "show", "pref", &preference.to_string()]),
+            ] {
+                let output = self.runner.run(Program::Ip, &args, None)?;
+                if !output.success() {
+                    if is_not_found(&output) {
+                        continue;
+                    }
+                    return Err(command_error_args(Program::Ip, &args, &output));
+                }
+                if output.stdout.iter().any(|byte| !byte.is_ascii_whitespace()) {
+                    return Err(Error::Helper(
+                        tr!("reserved rules or routes already exist; no automatic cleanup of an unknown resource")
+                            .into_owned(),
+                    ));
+                }
+            }
+        }
         for args in [
-            strings(&["rule", "show", "pref", &RULE_PRIORITY.to_string()]),
-            strings(&["-6", "rule", "show", "pref", &RULE_PRIORITY.to_string()]),
             strings(&["route", "show", "table", &ROUTE_TABLE.to_string()]),
             strings(&["-6", "route", "show", "table", &ROUTE_TABLE.to_string()]),
         ] {
@@ -802,6 +950,22 @@ impl<R: CommandRunner> WireGuardManager<R> {
             );
         }
         for rule in state.rules.iter().rev() {
+            if rule.split {
+                // One journaled entry stands for the exclude rule pair:
+                // delete the fail-closed companion first, then the main
+                // lookup rule.
+                self.cleanup_command(
+                    Program::Ip,
+                    split_unreachable_rule_args(rule.ipv6, "del"),
+                    &mut first_error,
+                );
+                self.cleanup_command(
+                    Program::Ip,
+                    split_main_rule_args(rule.ipv6, "del"),
+                    &mut first_error,
+                );
+                continue;
+            }
             let args = if rule.app_mark {
                 app_rule_args(rule.ipv6, "del")
             } else {
@@ -826,7 +990,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
                 .and_then(|mut guard| guard.take());
             match attachment {
                 Some(attachment) => {
-                    if let Err(error) = self.bpf.detach_apps(&attachment) {
+                    if let Err(error) = self.bpf.detach_marking(&attachment) {
                         first_error = Some(error);
                     }
                 }
@@ -1052,6 +1216,52 @@ fn app_rule_args(ipv6: bool, operation: &str) -> Vec<String> {
         &format!("{APP_FW_MARK:#x}"),
         "lookup",
         &ROUTE_TABLE.to_string(),
+    ]));
+    args
+}
+
+/// Inverse split mode, first exclude rule: traffic marked by the eBPF
+/// program (sockets of excluded applications) is looked up in the **main**
+/// table at a higher priority than the tunnel diversion rule, so it keeps
+/// the direct connection. Priorities are ordered so this rule is evaluated
+/// before [`RULE_PRIORITY`].
+fn split_main_rule_args(ipv6: bool, operation: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    if ipv6 {
+        args.push("-6".into());
+    }
+    args.extend(strings(&[
+        "rule",
+        operation,
+        "pref",
+        &SPLIT_RULE_PRIORITY_MAIN.to_string(),
+        "fwmark",
+        &format!("{SPLIT_FW_MARK:#x}"),
+        "lookup",
+        "main",
+    ]));
+    args
+}
+
+/// Inverse split mode, fail-closed companion of [`split_main_rule_args`]:
+/// when the main-table lookup of marked traffic fails (no direct route),
+/// the answer is `unreachable` instead of falling through to the tunnel
+/// diversion rule — an excluded application must never leak into the VPN.
+/// Evaluated after [`split_main_rule_args`] (higher priority number) and
+/// before the tunnel diversion rule.
+fn split_unreachable_rule_args(ipv6: bool, operation: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    if ipv6 {
+        args.push("-6".into());
+    }
+    args.extend(strings(&[
+        "rule",
+        operation,
+        "pref",
+        &SPLIT_RULE_PRIORITY_UNREACHABLE.to_string(),
+        "fwmark",
+        &format!("{SPLIT_FW_MARK:#x}"),
+        "unreachable",
     ]));
     args
 }
@@ -1555,7 +1765,7 @@ mod tests {
         *manager.runner.lan_output.lock().expect("lan") = b"192.168.122.0/24 dev enp1s0 proto dhcp scope link src 192.168.122.6 metric 100\nfe80::/64 dev enp1s0 proto kernel metric 256 scope link\n".to_vec();
 
         manager
-            .apply_with_options(&valid_profile("0.0.0.0/0, ::/0"), false, true, &None)
+            .apply_with_options(&valid_profile("0.0.0.0/0, ::/0"), false, true, &None, &None)
             .expect("apply keep-lan");
         let calls = manager.runner.calls();
         assert!(calls.iter().any(|call| call.program == Program::Ip
@@ -1601,7 +1811,7 @@ mod tests {
         *manager.runner.lan_output.lock().expect("lan") =
             b"192.168.122.0/24 dev enp1s0 proto dhcp scope link src 192.168.122.6\n".to_vec();
         manager
-            .apply_with_options(&valid_profile("0.0.0.0/0"), true, true, &None)
+            .apply_with_options(&valid_profile("0.0.0.0/0"), true, true, &None, &None)
             .expect("apply keep-lan + kill-switch");
         let calls = manager.runner.calls();
         let firewall = calls
@@ -1624,6 +1834,7 @@ mod tests {
                 &valid_profile("0.0.0.0/0, 198.51.100.0/24"),
                 false,
                 true,
+                &None,
                 &None,
             )
             .expect("apply keep-lan with identical prefix");
@@ -1686,21 +1897,24 @@ mod tests {
     /// Fake bpf backend: records calls, performs no syscall.
     #[derive(Default)]
     struct FakeBpf {
-        attached: Mutex<Vec<Vec<[u8; COMM_LEN]>>>,
+        attached: Mutex<Vec<(Vec<[u8; COMM_LEN]>, u32)>>,
         detaches: Mutex<usize>,
         fail_attach: Mutex<bool>,
     }
 
     impl BpfOps for FakeBpf {
-        fn attach_apps(&self, comms: &[[u8; COMM_LEN]]) -> Result<BpfAttachment> {
+        fn attach_marking(&self, comms: &[[u8; COMM_LEN]], mark: u32) -> Result<BpfAttachment> {
             if *self.fail_attach.lock().expect("fail_attach") {
                 return Err(Error::Helper("bpf unavailable".into()));
             }
-            self.attached.lock().expect("attached").push(comms.to_vec());
+            self.attached
+                .lock()
+                .expect("attached")
+                .push((comms.to_vec(), mark));
             Ok(BpfAttachment::fake())
         }
 
-        fn detach_apps(&self, _attachment: &BpfAttachment) -> Result<()> {
+        fn detach_marking(&self, _attachment: &BpfAttachment) -> Result<()> {
             *self.detaches.lock().expect("detaches") += 1;
             Ok(())
         }
@@ -1734,12 +1948,12 @@ mod tests {
     struct FakeBpfHandle(std::sync::Arc<FakeBpf>);
 
     impl BpfOps for FakeBpfHandle {
-        fn attach_apps(&self, comms: &[[u8; COMM_LEN]]) -> Result<BpfAttachment> {
-            self.0.attach_apps(comms)
+        fn attach_marking(&self, comms: &[[u8; COMM_LEN]], mark: u32) -> Result<BpfAttachment> {
+            self.0.attach_marking(comms, mark)
         }
 
-        fn detach_apps(&self, attachment: &BpfAttachment) -> Result<()> {
-            self.0.detach_apps(attachment)
+        fn detach_marking(&self, attachment: &BpfAttachment) -> Result<()> {
+            self.0.detach_marking(attachment)
         }
     }
 
@@ -1759,7 +1973,13 @@ mod tests {
         let (directory, manager, bpf) = manager_with_bpf(FakeRunner::default());
         let apps = Some(vec!["firefox".to_string(), "chromium".to_string()]);
         manager
-            .apply_with_options(&valid_profile("0.0.0.0/0, ::/0"), false, false, &apps)
+            .apply_with_options(
+                &valid_profile("0.0.0.0/0, ::/0"),
+                false,
+                false,
+                &apps,
+                &None,
+            )
             .expect("apply app mode");
         let calls = manager.runner.calls();
 
@@ -1784,9 +2004,10 @@ mod tests {
         // The eBPF program was armed with the truncated comm keys.
         let attached = bpf.attached.lock().expect("attached");
         assert_eq!(attached.len(), 1);
-        assert_eq!(attached[0].len(), 2);
-        assert_eq!(&attached[0][0][..7], b"firefox");
-        assert_eq!(&attached[0][1][..8], b"chromium");
+        assert_eq!(attached[0].0.len(), 2);
+        assert_eq!(attached[0].1, APP_FW_MARK);
+        assert_eq!(&attached[0].0[0][..7], b"firefox");
+        assert_eq!(&attached[0].0[1][..8], b"chromium");
         // State records the eBPF attachment for cleanup.
         let state = std::fs::read_to_string(directory.path().join("state.json")).expect("state");
         assert!(state.contains("\"ebpf\":true"));
@@ -1808,18 +2029,18 @@ mod tests {
         let profile = valid_profile("0.0.0.0/0");
         let apps = Some(vec!["firefox".to_string()]);
         assert!(manager
-            .apply_with_options(&profile, true, false, &apps)
+            .apply_with_options(&profile, true, false, &apps, &None)
             .is_err());
         assert!(manager
-            .apply_with_options(&profile, false, true, &apps)
+            .apply_with_options(&profile, false, true, &apps, &None)
             .is_err());
         let empty = Some(vec![]);
         assert!(manager
-            .apply_with_options(&profile, false, false, &empty)
+            .apply_with_options(&profile, false, false, &empty, &None)
             .is_err());
         let invalid = Some(vec!["fire fox".to_string()]);
         assert!(manager
-            .apply_with_options(&profile, false, false, &invalid)
+            .apply_with_options(&profile, false, false, &invalid, &None)
             .is_err());
         let too_many = Some(
             (0..MAX_APPS + 1)
@@ -1827,7 +2048,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         assert!(manager
-            .apply_with_options(&profile, false, false, &too_many)
+            .apply_with_options(&profile, false, false, &too_many, &None)
             .is_err());
         // Refusals happen before preflight: no system call, no bpf attach.
         assert!(manager.runner.calls().is_empty());
@@ -1840,7 +2061,7 @@ mod tests {
         *bpf.fail_attach.lock().expect("fail_attach") = true;
         let apps = Some(vec!["firefox".to_string()]);
         let error = manager
-            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps)
+            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps, &None)
             .expect_err("an attach failure must abort the apply");
         let message = error.to_string();
         assert!(
@@ -1867,14 +2088,224 @@ mod tests {
         let long_name = "a-very-long-application-name".to_string(); // > 15 chars
         let apps = Some(vec![long_name]);
         manager
-            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps)
+            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps, &None)
             .expect("apply");
         let attached = bpf.attached.lock().expect("attached");
         assert_eq!(attached.len(), 1);
-        let key = &attached[0][0];
+        let key = &attached[0].0[0];
         // 15 usable characters, NUL-padded.
         assert_eq!(&key[..15], b"a-very-long-app");
         assert_eq!(key[15], 0);
+    }
+
+    #[test]
+    fn split_mode_adds_exclude_rules_diversion_and_arms_ebpf() {
+        let (directory, manager, bpf) = manager_with_bpf(FakeRunner::default());
+        let split = Some(vec!["firefox".to_string(), "chromium".to_string()]);
+        manager
+            .apply_with_options(
+                &valid_profile("0.0.0.0/0, ::/0"),
+                false,
+                false,
+                &None,
+                &split,
+            )
+            .expect("apply split mode");
+        let calls = manager.runner.calls();
+
+        // Both families get the exclude pair (main lookup + fail-closed
+        // unreachable) and the full-tunnel diversion rule.
+        for ipv6 in [false, true] {
+            for args in [
+                split_main_rule_args(ipv6, "add"),
+                split_unreachable_rule_args(ipv6, "add"),
+                policy_rule_args(ipv6, "add"),
+            ] {
+                assert!(
+                    calls
+                        .iter()
+                        .any(|call| call.program == Program::Ip && call.args == args),
+                    "missing rule add: {args:?}"
+                );
+            }
+        }
+        // No application-mode diversion rule.
+        assert!(!calls
+            .iter()
+            .any(|call| call.args == app_rule_args(false, "add")));
+        // Split mode is a full tunnel for everything else: the tunnel DNS
+        // is configured through resolvectl, unlike application mode.
+        assert!(calls.iter().any(|call| {
+            call.program == Program::Resolvectl && call.args.contains(&"dns".into())
+        }));
+        // The eBPF program was armed with the split mark and the comm keys.
+        let attached = bpf.attached.lock().expect("attached");
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].1, SPLIT_FW_MARK);
+        assert_eq!(attached[0].0.len(), 2);
+        assert_eq!(&attached[0].0[0][..7], b"firefox");
+        // State records the eBPF attachment and the split rule entries.
+        let state = std::fs::read_to_string(directory.path().join("state.json")).expect("state");
+        assert!(state.contains("\"ebpf\":true"));
+        assert!(state.contains("\"split\":true"));
+
+        // Disconnect detaches the program and deletes every rule of the
+        // session, both exclude rules included.
+        manager.remove().expect("remove");
+        assert!(*bpf.detaches.lock().expect("detaches") >= 1);
+        let calls = manager.runner.calls();
+        for ipv6 in [false, true] {
+            for args in [
+                split_main_rule_args(ipv6, "del"),
+                split_unreachable_rule_args(ipv6, "del"),
+                policy_rule_args(ipv6, "del"),
+            ] {
+                assert!(
+                    calls
+                        .iter()
+                        .any(|call| call.program == Program::Ip && call.args == args),
+                    "missing rule del: {args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_mode_refuses_kill_switch_apps_and_bad_lists_before_any_call() {
+        let (_directory, manager, bpf) = manager_with_bpf(FakeRunner::default());
+        let profile = valid_profile("0.0.0.0/0");
+        let split = Some(vec!["firefox".to_string()]);
+        let apps = Some(vec!["chromium".to_string()]);
+        // --split with --kill-switch: the Network Lock would block the
+        // direct traffic of excluded applications.
+        assert!(manager
+            .apply_with_options(&profile, true, false, &None, &split)
+            .is_err());
+        // --split with --apps: mutually exclusive.
+        assert!(manager
+            .apply_with_options(&profile, false, false, &apps, &split)
+            .is_err());
+        let empty = Some(vec![]);
+        assert!(manager
+            .apply_with_options(&profile, false, false, &None, &empty)
+            .is_err());
+        let invalid = Some(vec!["fire fox".to_string()]);
+        assert!(manager
+            .apply_with_options(&profile, false, false, &None, &invalid)
+            .is_err());
+        let too_many = Some(
+            (0..MAX_APPS + 1)
+                .map(|i| format!("app{i}"))
+                .collect::<Vec<_>>(),
+        );
+        assert!(manager
+            .apply_with_options(&profile, false, false, &None, &too_many)
+            .is_err());
+        // Refusals happen before preflight: no system call, no bpf attach.
+        assert!(manager.runner.calls().is_empty());
+        assert!(bpf.attached.lock().expect("attached").is_empty());
+
+        // --keep-lan remains allowed in split mode (the LAN stays outside
+        // the tunnel for the tunneled traffic too).
+        let (_directory, manager, _bpf) = manager_with_bpf(FakeRunner::default());
+        manager
+            .apply_with_options(&profile, false, true, &None, &split)
+            .expect("split + keep-lan is allowed");
+    }
+
+    #[test]
+    fn split_mode_attach_failure_rolls_back_without_detaching() {
+        let (directory, manager, bpf) = manager_with_bpf(FakeRunner::default());
+        *bpf.fail_attach.lock().expect("fail_attach") = true;
+        let split = Some(vec!["firefox".to_string()]);
+        let error = manager
+            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &None, &split)
+            .expect_err("an attach failure must abort the apply");
+        let message = error.to_string();
+        assert!(
+            !message.contains("incomplete rollback"),
+            "rollback should have been complete: {message}"
+        );
+        assert_eq!(*bpf.detaches.lock().expect("detaches"), 0);
+        // Both exclude rules and the diversion rule are rolled back.
+        let calls = manager.runner.calls();
+        for args in [
+            split_main_rule_args(false, "del"),
+            split_unreachable_rule_args(false, "del"),
+            policy_rule_args(false, "del"),
+        ] {
+            assert!(
+                calls
+                    .iter()
+                    .any(|call| call.program == Program::Ip && call.args == args),
+                "missing rollback rule del: {args:?}"
+            );
+        }
+        assert!(!directory.path().join("state.json").exists());
+    }
+
+    #[test]
+    fn split_mode_dns_redirect_guards_the_excluded_mark() {
+        // Uplink-mode resolv.conf: the dns_nat redirect exists in split
+        // mode (tunneled applications still resolve through the tunnel)
+        // but never catches the marked sockets of excluded applications.
+        let (directory, split_manager, _bpf) = manager_with_bpf(FakeRunner::default());
+        let resolv = directory.path().join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 10.0.2.3\nnameserver fec0::3\n").expect("resolv.conf");
+        let split_manager = split_manager.with_resolv_conf(resolv);
+        let split = Some(vec!["firefox".to_string()]);
+
+        split_manager
+            .apply_with_options(&dual_stack_dns_profile(), false, false, &None, &split)
+            .expect("apply split mode");
+        let input = nft_input(&split_manager);
+        assert!(
+            input.contains("ip daddr 10.0.2.3 meta mark != 0xca6e udp dport 53 dnat to 10.66.66.1")
+        );
+        assert!(
+            input.contains("ip6 daddr fec0::3 meta mark != 0xca6e udp dport 53 dnat to fd00::1")
+        );
+
+        // Full-tunnel mode with the same fixture keeps the unguarded
+        // redirect (no marked sockets exist there).
+        let (directory, full_manager) = manager(FakeRunner::default());
+        let resolv = directory.path().join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 10.0.2.3\n").expect("resolv.conf");
+        let full_manager = full_manager.with_resolv_conf(resolv);
+        full_manager
+            .apply(&dual_stack_dns_profile(), false)
+            .expect("apply full tunnel");
+        let input = nft_input(&full_manager);
+        assert!(input.contains("ip daddr 10.0.2.3 udp dport 53 dnat to 10.66.66.1"));
+        assert!(!input.contains("meta mark !="));
+    }
+
+    #[test]
+    fn legacy_state_without_split_field_still_deserializes() {
+        // A state journaled by 0.4.x (no "split" key on rules) must still
+        // be readable after an upgrade so disconnect can reconcile it.
+        let legacy = br#"{
+            "interface_created": true,
+            "firewall": false,
+            "dns": true,
+            "ebpf": true,
+            "routes": [],
+            "rules": [
+                {"ipv6": false, "app_mark": true},
+                {"ipv6": true, "app_mark": false}
+            ],
+            "degraded": false
+        }"#;
+        let state: ActiveState = serde_json::from_slice(legacy).expect("legacy state");
+        assert!(state.ebpf);
+        assert_eq!(state.rules.len(), 2);
+        assert!(state.rules[0].app_mark);
+        assert!(!state.rules[0].split);
+        assert!(!state.rules[1].app_mark);
+        assert!(!state.rules[1].split);
+        // Round-trip keeps the new field explicit.
+        let serialized = serde_json::to_string(&state).expect("serialize");
+        assert!(serialized.contains("\"split\":false"));
     }
 
     #[test]
@@ -1950,7 +2381,7 @@ nameserver 2001:db8::53 # inline comment
             b"10.0.2.3 dev ens6 src 10.0.2.15 uid 1000\n".to_vec();
         let apps = Some(vec!["firefox".to_string()]);
         manager
-            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps)
+            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps, &None)
             .expect("apply app mode");
         let calls = manager.runner.calls();
         // The uplink server is pinned as a /32 host route via its physical
@@ -1991,7 +2422,7 @@ nameserver 2001:db8::53 # inline comment
             b"10.9.9.9 via 10.0.2.2 dev ens6 src 10.0.2.15 uid 1000\n".to_vec();
         let apps = Some(vec!["firefox".to_string()]);
         manager
-            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps)
+            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps, &None)
             .expect("apply app mode");
         let calls = manager.runner.calls();
         let pin = calls
@@ -2125,7 +2556,7 @@ nameserver 2001:db8::53 # inline comment
         let apps = Some(vec!["firefox".to_string()]);
 
         manager
-            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps)
+            .apply_with_options(&valid_profile("0.0.0.0/0"), false, false, &apps, &None)
             .expect("apply app mode");
         // Application mode keeps DNS on the direct connection: no nftables
         // table, no redirect.

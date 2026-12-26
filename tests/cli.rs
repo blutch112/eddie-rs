@@ -237,3 +237,135 @@ fn apps_subcommand_lists_and_edits_the_selection() {
     let content = fs::read_to_string(&selection).expect("selection file");
     assert!(!content.contains("\"firefox\""));
 }
+
+#[test]
+fn connect_split_flag_is_validated_by_the_cli() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let (content, _, _) = valid_profile();
+    let profile = write_profile(directory.path(), &content, 0o600);
+    let absent_socket = directory.path().join("absent.sock");
+
+    // --split conflicts with --kill-switch and --apps.
+    for conflicting in [
+        vec!["connect", "--split", "--kill-switch"],
+        vec!["connect", "--split", "--apps"],
+    ] {
+        Command::cargo_bin("eddie-rs")
+            .expect("binary")
+            .args(conflicting)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("cannot be used with"));
+    }
+
+    // With an empty exclusion selection, --split fails before reaching the
+    // helper.
+    let home = directory.path().join("home");
+    fs::create_dir_all(home.join(".config/eddie-rs")).expect("config dir");
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .arg("connect")
+        .arg("--profile")
+        .arg(&profile)
+        .arg("--split")
+        .arg("--socket")
+        .arg(&absent_socket)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no application selected"));
+}
+
+#[test]
+fn split_subcommand_lists_and_edits_the_exclusion_selection() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let home = directory.path().join("home");
+    let apps_dir = home.join(".local/share/applications");
+    fs::create_dir_all(&apps_dir).expect("apps dir");
+    fs::write(
+        apps_dir.join("firefox.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Firefox\nExec=firefox %u\n",
+    )
+    .expect("desktop file");
+
+    // `split list` shows the installed application with the exclusion
+    // column, and does not touch the apps.toml selection.
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["split", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Firefox"))
+        .stdout(predicate::str::contains("Outside VPN"));
+
+    // `split enable` persists the exclusion selection (mode 0600 file,
+    // `excluded` key) independently from apps.toml.
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["split", "enable", "firefox"])
+        .assert()
+        .success();
+    let selection = home.join(".config/eddie-rs/split.toml");
+    let content = fs::read_to_string(&selection).expect("selection file");
+    assert!(content.contains("excluded"));
+    assert!(content.contains("firefox"));
+    assert_eq!(
+        fs::metadata(&selection)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(!home.join(".config/eddie-rs/apps.toml").exists());
+
+    // Unknown application names are refused.
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["split", "enable", "not-installed"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unknown application"));
+
+    // `split disable` removes the exclusion.
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["split", "disable", "firefox"])
+        .assert()
+        .success();
+    let content = fs::read_to_string(&selection).expect("selection file");
+    assert!(!content.contains("\"firefox\""));
+
+    // `split clear` empties the selection.
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["split", "enable", "firefox"])
+        .assert()
+        .success();
+    Command::cargo_bin("eddie-rs")
+        .expect("binary")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["split", "clear"])
+        .assert()
+        .success();
+    let content = fs::read_to_string(&selection).expect("selection file");
+    assert!(!content.contains("\"firefox\""));
+}

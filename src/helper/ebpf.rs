@@ -1,19 +1,37 @@
 //! Minimal eBPF support for application-based split tunneling.
 //!
+//! Two modes share this fixed marking program, distinguished only by the
+//! mark constant patched into the bytecode (never by user input):
+//! - `connect --apps` (application mode): sockets of the *selected*
+//!   applications are marked [`APP_FW_MARK`] and a `fwmark` policy rule
+//!   diverts only them into the tunnel table;
+//! - `connect --split` (inverse split mode): sockets of the *excluded*
+//!   applications are marked [`SPLIT_FW_MARK`] and two higher-priority
+//!   policy rules keep them on the main table (direct connection), with a
+//!   fail-closed `unreachable` rule when no direct route exists.
+//!
 //! Security model:
 //! - The program is a **fixed, hand-assembled** bytecode built here; no
-//!   user-supplied instruction ever reaches the kernel verifier.
+//!   user-supplied instruction ever reaches the kernel verifier. The mark
+//!   is one of two constants defined in this module.
 //! - The only user input is the list of process names (comm) populating a
 //!   hash map. Names are validated, truncated to the kernel comm limit and
 //!   capped ([`MAX_APPS`]).
 //! - The program runs at socket creation (cgroup sock create hook) in the
 //!   process context, looks up the current comm in the map and, on match,
-//!   sets the socket mark to [`APP_FW_MARK`]. Policy routing (`ip rule
-//!   fwmark`) then sends marked traffic through the tunnel table.
+//!   sets the socket mark. Policy routing (`ip rule fwmark`) then routes
+//!   marked traffic according to the active mode.
 //! - Loading/attaching requires privileges the unprivileged client does not
 //!   have (verified on SELinux-enforcing Fedora: bpf() is refused for user
 //!   domains and allowed for the helper's service domain), so only the root
 //!   helper can arm application marking.
+//! - **Mark separation**: [`SPLIT_FW_MARK`] is distinct from the WireGuard
+//!   interface mark (`0xca6c`) and from [`APP_FW_MARK`]. A marking program
+//!   left behind by a crashed helper is therefore inert in every later
+//!   mode: in full-tunnel mode the diversion rule `not fwmark 0xca6c`
+//!   still sends `0xca6e`-marked traffic into the tunnel (no leak out of
+//!   the VPN), and the next app-mode or split-mode attach replaces the
+//!   stale program (`BPF_F_ALLOW_OVERRIDE`).
 //!
 //! Lifecycle: attach uses the legacy `BPF_PROG_ATTACH` cgroup attachment
 //! with `BPF_F_ALLOW_OVERRIDE`. The helper keeps the program and map file
@@ -32,9 +50,18 @@ use crate::error::{Error, Result};
 use crate::profile::COMM_LEN;
 use crate::trf;
 
-/// Mark set on sockets of selected applications. Distinct from the
-/// WireGuard interface mark (0xca6c) so endpoint traffic is never caught.
+/// Mark set on sockets of selected applications (`connect --apps`).
+/// Distinct from the WireGuard interface mark (0xca6c) so endpoint traffic
+/// is never caught, and from [`SPLIT_FW_MARK`] so a stale program of either
+/// mode stays inert in the other mode.
 pub const APP_FW_MARK: u32 = 0xca6d;
+/// Mark set on sockets of excluded applications (`connect --split`, inverse
+/// split tunnel). Distinct from the WireGuard interface mark (0xca6c): the
+/// full-tunnel diversion rule `not fwmark 0xca6c` still matches this mark,
+/// so a program left behind by a crashed helper can never divert traffic
+/// out of a later full-tunnel session. Distinct from [`APP_FW_MARK`] so the
+/// two modes never confuse each other's rules.
+pub const SPLIT_FW_MARK: u32 = 0xca6e;
 /// Maximum number of selected applications.
 pub const MAX_APPS: usize = 64;
 /// Program name used to identify our attachments in kernel listings.
@@ -123,7 +150,9 @@ impl Insn {
 }
 
 /// Builds the fixed marking program. `map_fd` is patched into the
-/// pseudo-map-fd load instruction.
+/// pseudo-map-fd load instruction and `mark` into the mark store; both are
+/// constants chosen by the helper ([`APP_FW_MARK`] or [`SPLIT_FW_MARK`],
+/// never user input).
 ///
 /// The 16-byte comm buffer is zeroed before the `bpf_get_current_comm`
 /// call: on older kernels (verified on 6.1) the helper uses `strscpy`,
@@ -132,7 +161,7 @@ impl Insn {
 /// keys built by [`comm_key`](crate::profile::comm_key). Pre-zeroing makes
 /// the key deterministic on every kernel; on newer kernels that fully
 /// initialize the buffer the stores are simply overwritten.
-pub fn build_program(map_fd: RawFd) -> Vec<Insn> {
+pub fn build_program(map_fd: RawFd, mark: u32) -> Vec<Insn> {
     vec![
         Insn::new(BPF_MOV64_REG, 6, 1, 0, 0),  // r6 = r1 (save ctx)
         Insn::new(BPF_MOV64_REG, 1, 10, 0, 0), // r1 = r10 (frame pointer)
@@ -149,7 +178,7 @@ pub fn build_program(map_fd: RawFd) -> Vec<Insn> {
         Insn::new(BPF_JMP_CALL, 0, 0, 0, BPF_FUNC_MAP_LOOKUP_ELEM as i32), // call map_lookup_elem
         Insn::new(BPF_JMP_JEQ_K, 0, 0, 3, 0),  // if r0 == 0 goto end (+3)
         Insn::new(BPF_MOV64_REG, 1, 6, 0, 0),  // r1 = r6 (ctx)
-        Insn::new(BPF_MOV64_IMM, 2, 0, 0, APP_FW_MARK as i32), // r2 = mark
+        Insn::new(BPF_MOV64_IMM, 2, 0, 0, mark as i32), // r2 = mark
         Insn::new(BPF_STX_MEM_W, 1, 2, BPF_SOCK_MARK_OFFSET, 0), // *(u32*)(r1+16) = r2
         Insn::new(BPF_MOV64_IMM, 0, 0, 0, 1),  // r0 = 1 (allow socket creation)
         Insn::new(BPF_JMP_EXIT, 0, 0, 0, 0),   // exit
@@ -196,8 +225,8 @@ fn close_fd(fd: RawFd) {
 /// descriptors the helper must keep open for the session. The cgroup
 /// attachment itself persists independently of the descriptors, so dropping
 /// this struct without detaching first leaves the program attached (inert
-/// while no fwmark rule references [`APP_FW_MARK`], and replaced on the next
-/// attach thanks to `BPF_F_ALLOW_OVERRIDE`).
+/// while no fwmark rule gives the mark a routing effect, and replaced on the
+/// next attach thanks to `BPF_F_ALLOW_OVERRIDE`).
 pub struct BpfAttachment {
     prog_fd: RawFd,
     map_fd: RawFd,
@@ -229,14 +258,15 @@ impl Drop for BpfAttachment {
 /// Operations the helper needs from the bpf subsystem. Abstracted so unit
 /// tests can substitute a fake that performs no syscall.
 pub trait BpfOps: Send + Sync {
-    /// Creates the comm map, loads the marking program and attaches it to
-    /// the root cgroup with `BPF_F_ALLOW_OVERRIDE` (replacing any stale
-    /// program from a crashed helper). Returns the attachment whose
-    /// descriptors must stay open until [`BpfOps::detach_apps`].
-    fn attach_apps(&self, comms: &[[u8; COMM_LEN]]) -> Result<BpfAttachment>;
+    /// Creates the comm map, loads the marking program (with the given mark
+    /// constant) and attaches it to the root cgroup with
+    /// `BPF_F_ALLOW_OVERRIDE` (replacing any stale program from a crashed
+    /// helper). Returns the attachment whose descriptors must stay open
+    /// until [`BpfOps::detach_marking`].
+    fn attach_marking(&self, comms: &[[u8; COMM_LEN]], mark: u32) -> Result<BpfAttachment>;
     /// Detaches the marking program from the root cgroup and releases the
     /// attachment descriptors.
-    fn detach_apps(&self, attachment: &BpfAttachment) -> Result<()>;
+    fn detach_marking(&self, attachment: &BpfAttachment) -> Result<()>;
 }
 
 /// Real implementation performing the bpf(2) syscalls.
@@ -269,8 +299,8 @@ impl SysBpf {
             .map_err(|e| Error::Helper(trf!("cannot populate the application map: {0}", e)))
     }
 
-    fn prog_load(&self, map_fd: RawFd) -> Result<RawFd> {
-        let insns = build_program(map_fd);
+    fn prog_load(&self, map_fd: RawFd, mark: u32) -> Result<RawFd> {
+        let insns = build_program(map_fd, mark);
         let mut insn_bytes = Vec::with_capacity(insns.len() * 8);
         for insn in &insns {
             insn_bytes.extend_from_slice(&insn.to_bytes());
@@ -367,7 +397,7 @@ impl SysBpf {
 }
 
 impl BpfOps for SysBpf {
-    fn attach_apps(&self, comms: &[[u8; COMM_LEN]]) -> Result<BpfAttachment> {
+    fn attach_marking(&self, comms: &[[u8; COMM_LEN]], mark: u32) -> Result<BpfAttachment> {
         if comms.is_empty() || comms.len() > MAX_APPS {
             return Err(Error::Helper(trf!(
                 "invalid application list size ({0}); expected 1..{1}",
@@ -376,7 +406,7 @@ impl BpfOps for SysBpf {
             )));
         }
         let map_fd = self.map_create()?;
-        match self.attach_loaded_map(map_fd, comms) {
+        match self.attach_loaded_map(map_fd, comms, mark) {
             Ok(prog_fd) => Ok(BpfAttachment::new(prog_fd, map_fd)),
             Err(e) => {
                 close_fd(map_fd);
@@ -385,7 +415,7 @@ impl BpfOps for SysBpf {
         }
     }
 
-    fn detach_apps(&self, attachment: &BpfAttachment) -> Result<()> {
+    fn detach_marking(&self, attachment: &BpfAttachment) -> Result<()> {
         let cgroup_fd = self.open_root_cgroup()?;
         let result = self.prog_detach(attachment.prog_fd, cgroup_fd);
         close_fd(cgroup_fd);
@@ -397,11 +427,16 @@ impl SysBpf {
     /// Populates the map, loads the program and attaches it. On success the
     /// caller owns both `map_fd` and the returned program fd; on failure
     /// every descriptor opened here is closed before returning.
-    fn attach_loaded_map(&self, map_fd: RawFd, comms: &[[u8; COMM_LEN]]) -> Result<RawFd> {
+    fn attach_loaded_map(
+        &self,
+        map_fd: RawFd,
+        comms: &[[u8; COMM_LEN]],
+        mark: u32,
+    ) -> Result<RawFd> {
         for comm in comms {
             self.map_update(map_fd, comm)?;
         }
-        let prog_fd = self.prog_load(map_fd)?;
+        let prog_fd = self.prog_load(map_fd, mark)?;
         let result = (|| {
             let cgroup_fd = self.open_root_cgroup()?;
             let attach_result = self.prog_attach(prog_fd, cgroup_fd);
@@ -433,9 +468,9 @@ mod tests {
     }
 
     #[test]
-    fn program_is_fixed_and_patches_only_the_map_fd() {
-        let a = build_program(100);
-        let b = build_program(200);
+    fn program_is_fixed_and_patches_only_the_map_fd_and_mark() {
+        let a = build_program(100, APP_FW_MARK);
+        let b = build_program(200, APP_FW_MARK);
         assert_eq!(a.len(), 19);
         assert_eq!(a.len(), b.len());
         let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
@@ -443,6 +478,14 @@ mod tests {
         assert_eq!(diffs, vec![8]);
         assert_eq!(a[8].imm, 100);
         assert_eq!(b[8].imm, 200);
+        // The mark is the only other patched constant: two programs built
+        // with the same map fd but different marks differ only at the mark
+        // store.
+        let c = build_program(100, SPLIT_FW_MARK);
+        let mark_diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != c[i]).collect();
+        assert_eq!(mark_diffs, vec![15]);
+        assert_eq!(a[15].imm, APP_FW_MARK as i32);
+        assert_eq!(c[15].imm, SPLIT_FW_MARK as i32);
         // The comm buffer is zeroed before the helper call so the map key
         // is deterministic even on kernels whose get_current_comm does not
         // pad the buffer (strscpy semantics, verified on 6.1).
@@ -455,10 +498,19 @@ mod tests {
         // The mark store targets bpf_sock.mark at offset 16.
         assert_eq!(a[16].code, BPF_STX_MEM_W);
         assert_eq!(a[16].off, BPF_SOCK_MARK_OFFSET);
-        assert_eq!(a[15].imm, APP_FW_MARK as i32);
         // The program always allows socket creation and exits cleanly.
         assert_eq!(a[17].imm, 1);
         assert_eq!(a[18].code, BPF_JMP_EXIT);
+    }
+
+    #[test]
+    fn marks_are_pairwise_distinct() {
+        // Security invariant: the split mark must stay distinct from the
+        // WireGuard interface mark (0xca6c) and from the application mark,
+        // so a stale marking program is inert in every other mode.
+        assert_ne!(SPLIT_FW_MARK, APP_FW_MARK);
+        assert_ne!(SPLIT_FW_MARK, crate::profile::WG_FW_MARK);
+        assert_ne!(APP_FW_MARK, crate::profile::WG_FW_MARK);
     }
 
     #[test]

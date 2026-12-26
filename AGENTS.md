@@ -42,13 +42,19 @@ counts in sync with behavior changes.
 - `src/helper/` — root helper (single UID via `SO_PEERCRED`, no shell, fixed
   executable paths, journaled state, fail-closed cleanup).
 - `src/helper/ebpf.rs` — fixed hand-assembled eBPF socket-marking program
-  for application split tunneling (19 instructions, comm buffer pre-zeroed
-  for kernel 6.1 strscpy semantics; legacy BPF_PROG_ATTACH with kept fds).
+  for application split tunneling and inverse split tunneling (19
+  instructions, comm buffer pre-zeroed for kernel 6.1 strscpy semantics;
+  legacy BPF_PROG_ATTACH with kept fds; the mark constant `0xca6d` /
+  `0xca6e` is patched in by the helper, never user input).
 - `src/helper/wireguard.rs` — tunnel apply/cleanup: dedicated routing table,
-  policy rules, Network Lock and full-tunnel DNS redirect (nftables),
-  uplink DNS pinning in application mode, journaled state.
-- `src/apps.rs` — application split-tunneling selection (XDG .desktop scan,
-  interactive UI, `apps.toml`).
+  policy rules (full-tunnel diversion 32764, application diversion, inverse
+  split exclude pair 32760/32761 with fail-closed `unreachable`), Network
+  Lock and full-tunnel DNS redirect (nftables, with a `meta mark != 0xca6e`
+  guard in split mode), uplink DNS pinning in application mode, journaled
+  state.
+- `src/apps.rs` — application selection for both split-tunnel modes (XDG
+  .desktop scan, interactive UI, `apps.toml` for `apps` / `split.toml`
+  with key `excluded` for `split`).
 - `src/airvpn/` — AirVPN protocol (pinned RSA-4096 bootstrap, fail-closed
   `act=connect`, protected 0600 files).
 - `src/selector.rs` — automatic fastest-server selection.
@@ -74,10 +80,17 @@ counts in sync with behavior changes.
   **The helper never writes system files** — `resolv.conf` included. DNS and
   routing fixes go through netlink/nftables (CAP_NET_ADMIN), not file
   writes. The full-tunnel DNS redirect (`dns_nat` dnat chain) must stay:
-  full-tunnel mode only, built from the validated profile DNS servers and
-  the trust-checked `resolv.conf` parse, no leak to the uplink resolver,
-  no redirect for loopback stubs or in application mode, table journaled
-  and removed on disconnect.
+  full-tunnel and inverse-split modes only (never application mode), built
+  from the validated profile DNS servers and the trust-checked `resolv.conf`
+  parse, no leak to the uplink resolver, no redirect for loopback stubs,
+  with a `meta mark != 0xca6e` guard on the dnat rules in inverse-split
+  mode so excluded applications keep resolving directly, table journaled
+  and removed on disconnect. The inverse-split exclude rules must keep
+  their fail-closed `unreachable` companion (priority 32761) so marked
+  traffic never falls through into the tunnel, and the split mark `0xca6e`
+  must stay distinct from the WireGuard mark `0xca6c` and the application
+  mark `0xca6d` (a stale marking program must be inert in every other
+  mode).
 - Never log or print credentials, private/preshared keys, XML bodies or IPC
   payloads. Secret files are written 0600, `O_NOFOLLOW`, atomic rename.
 - User-facing strings: English source wrapped in `tr!`/`trf!`, with a catalog

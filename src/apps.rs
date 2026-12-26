@@ -3,9 +3,14 @@
 //! Installed applications are discovered from the freedesktop `.desktop`
 //! files (XDG data directories). Each entry maps a display name to the
 //! binary basename, which is what the kernel `comm` of the process matches.
-//! The selection is persisted in `apps.toml` (mode 0600, atomic writes)
-//! next to the AirVPN configuration and sent to the root helper on
-//! `connect --apps`.
+//! Two independent selections are persisted next to the AirVPN
+//! configuration (mode 0600, atomic writes) and sent to the root helper on
+//! connect:
+//! - [`SelectionKind::Apps`] (`apps.toml`, key `apps`): the applications
+//!   that use the VPN (`eddie-rs apps`, `connect --apps`);
+//! - [`SelectionKind::Split`] (`split.toml`, key `excluded`): the
+//!   applications excluded from the VPN (`eddie-rs split`,
+//!   `connect --split`), everything else uses the tunnel.
 //!
 //! Known limits (documented in README):
 //! - matching is by process name (comm, 15 characters), not by executable
@@ -34,10 +39,74 @@ pub struct AppEntry {
     pub binary: String,
 }
 
+/// Which selection a command manages: the applications that use the VPN
+/// (`eddie-rs apps`, `connect --apps`) or the applications excluded from
+/// the VPN (`eddie-rs split`, `connect --split`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectionKind {
+    Apps,
+    Split,
+}
+
+impl SelectionKind {
+    /// Selection file name, next to the AirVPN configuration.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Apps => "apps.toml",
+            Self::Split => "split.toml",
+        }
+    }
+
+    /// TOML key holding the binary names in the selection file.
+    fn toml_key(self) -> &'static str {
+        match self {
+            Self::Apps => "apps",
+            Self::Split => "excluded",
+        }
+    }
+
+    /// Command name used in user-facing hints.
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::Apps => "eddie-rs apps",
+            Self::Split => "eddie-rs split",
+        }
+    }
+
+    /// Header of the interactive checkbox list (English source string).
+    fn interactive_header(self) -> &'static str {
+        match self {
+            Self::Apps => "Applications (checked = traffic through the VPN):",
+            Self::Split => {
+                "Applications (checked = traffic OUTSIDE the VPN, on the direct connection):"
+            }
+        }
+    }
+
+    /// First comment line of the persisted selection file.
+    fn file_header(self) -> &'static str {
+        match self {
+            Self::Apps => "# eddie-rs application split-tunnel selection",
+            Self::Split => "# eddie-rs inverse split-tunnel selection (excluded applications)",
+        }
+    }
+
+    /// Column header of the list table (English source string): what a
+    /// checked application means for its traffic.
+    pub fn table_column(self) -> &'static str {
+        match self {
+            Self::Apps => "VPN",
+            Self::Split => "Outside VPN",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct SelectionFile {
     #[serde(default)]
     apps: Vec<String>,
+    #[serde(default)]
+    excluded: Vec<String>,
 }
 
 /// Directories scanned for `.desktop` files, in increasing priority order
@@ -180,16 +249,16 @@ pub fn scan_installed() -> Vec<AppEntry> {
 }
 
 /// Path of the selection file, next to the AirVPN configuration.
-pub fn selection_path(config_path: &Path) -> PathBuf {
+pub fn selection_path(config_path: &Path, kind: SelectionKind) -> PathBuf {
     config_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join("apps.toml")
+        .join(kind.file_name())
 }
 
 /// Loads the persisted selection (binary names). A missing file is an empty
 /// selection; an unreadable one is an error.
-pub fn load_selection(path: &Path) -> Result<BTreeSet<String>> {
+pub fn load_selection(path: &Path, kind: SelectionKind) -> Result<BTreeSet<String>> {
     let content = match fs::read_to_string(path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
@@ -197,8 +266,12 @@ pub fn load_selection(path: &Path) -> Result<BTreeSet<String>> {
     };
     let file: SelectionFile = toml::from_str(&content)
         .map_err(|e| Error::Config(trf!("invalid application selection file: {0}", e)))?;
+    let names = match kind {
+        SelectionKind::Apps => file.apps,
+        SelectionKind::Split => file.excluded,
+    };
     let mut set = BTreeSet::new();
-    for name in file.apps {
+    for name in names {
         if !crate::profile::valid_app_name(&name) {
             return Err(Error::Config(trf!(
                 "invalid application name '{0}' in {1}",
@@ -212,7 +285,11 @@ pub fn load_selection(path: &Path) -> Result<BTreeSet<String>> {
 }
 
 /// Persists the selection atomically, mode 0600.
-pub fn save_selection(path: &Path, selection: &BTreeSet<String>) -> Result<()> {
+pub fn save_selection(
+    path: &Path,
+    selection: &BTreeSet<String>,
+    kind: SelectionKind,
+) -> Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt;
     let parent = path.parent().ok_or_else(|| {
@@ -222,9 +299,11 @@ pub fn save_selection(path: &Path, selection: &BTreeSet<String>) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
-    let mut content = String::from("# eddie-rs application split-tunnel selection\n");
+    let mut content = String::from(kind.file_header());
+    content.push('\n');
     content.push_str("# Binary names (process comm), one per line of the list.\n");
-    content.push_str("apps = [");
+    content.push_str(kind.toml_key());
+    content.push_str(" = [");
     for (index, name) in selection.iter().enumerate() {
         if index > 0 {
             content.push_str(", ");
@@ -244,6 +323,7 @@ pub fn save_selection(path: &Path, selection: &BTreeSet<String>) -> Result<()> {
 pub fn run_interactive(
     entries: &[AppEntry],
     selected: &BTreeSet<String>,
+    kind: SelectionKind,
 ) -> Result<BTreeSet<String>> {
     if entries.is_empty() {
         return Err(Error::Config(
@@ -251,17 +331,15 @@ pub fn run_interactive(
         ));
     }
     if !std::io::stdin().is_terminal() {
-        return Err(Error::Config(
-            tr!("interactive selection requires a terminal; use 'eddie-rs apps list', 'enable' and 'disable'").into_owned(),
-        ));
+        return Err(Error::Config(trf!(
+            "interactive selection requires a terminal; use '{0} list', 'enable' and 'disable'",
+            kind.command()
+        )));
     }
     let mut selection = selected.clone();
     let stdin = std::io::stdin();
     loop {
-        println!(
-            "{}",
-            tr!("Applications (checked = traffic through the VPN):")
-        );
+        println!("{}", tr!(kind.interactive_header()));
         for (index, entry) in entries.iter().enumerate() {
             let mark = if selection.contains(&entry.binary) {
                 "x"
@@ -359,20 +437,54 @@ mod tests {
     #[test]
     fn selection_round_trip() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let path = directory.path().join("apps.toml");
+        for kind in [SelectionKind::Apps, SelectionKind::Split] {
+            let path = directory.path().join(kind.file_name());
+            let mut selection = BTreeSet::new();
+            selection.insert("firefox".to_string());
+            selection.insert("chromium".to_string());
+            save_selection(&path, &selection, kind).expect("save");
+            let loaded = load_selection(&path, kind).expect("load");
+            assert_eq!(loaded, selection);
+            // Mode 0600.
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            // The file uses the kind's TOML key.
+            let content = fs::read_to_string(&path).expect("content");
+            assert!(content.contains(&format!("{} = [", kind.toml_key())));
+            // Missing file is an empty selection.
+            assert!(load_selection(&directory.path().join("absent.toml"), kind)
+                .expect("absent")
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn kinds_use_independent_files_and_keys() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let config = directory.path().join("airvpn.toml");
+        assert_eq!(
+            selection_path(&config, SelectionKind::Apps),
+            directory.path().join("apps.toml")
+        );
+        assert_eq!(
+            selection_path(&config, SelectionKind::Split),
+            directory.path().join("split.toml")
+        );
+        // A selection saved for one kind is invisible to the other.
         let mut selection = BTreeSet::new();
         selection.insert("firefox".to_string());
-        selection.insert("chromium".to_string());
-        save_selection(&path, &selection).expect("save");
-        let loaded = load_selection(&path).expect("load");
-        assert_eq!(loaded, selection);
-        // Mode 0600.
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&path).expect("metadata").permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-        // Missing file is an empty selection.
-        assert!(load_selection(&directory.path().join("absent.toml"))
-            .expect("absent")
-            .is_empty());
+        save_selection(
+            &selection_path(&config, SelectionKind::Apps),
+            &selection,
+            SelectionKind::Apps,
+        )
+        .expect("save apps");
+        assert!(load_selection(
+            &selection_path(&config, SelectionKind::Split),
+            SelectionKind::Split
+        )
+        .expect("load split")
+        .is_empty());
     }
 }

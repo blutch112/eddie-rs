@@ -129,7 +129,8 @@ fn handle_connection<R: CommandRunner>(
             kill_switch,
             keep_lan,
             apps,
-        } => match manager.apply_with_options(&profile, kill_switch, keep_lan, &apps) {
+            split,
+        } => match manager.apply_with_options(&profile, kill_switch, keep_lan, &apps, &split) {
             Ok(message) => Response::Ok { message },
             Err(error) => Response::error("apply_failed", error.to_string()),
         },

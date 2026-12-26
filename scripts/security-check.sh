@@ -72,13 +72,29 @@ echo "=== Application split tunneling (eBPF) ==="
 # The socket-marking program is fixed hand-assembled bytecode: no
 # user-supplied instruction ever reaches the kernel. The only user input is
 # the comm name list, validated and capped helper-side. The app mark stays
-# distinct from the WireGuard mark.
+# distinct from the WireGuard mark, and the inverse-split mark stays
+# distinct from both, so a program left behind by a crashed helper is inert
+# in every other mode.
 require "application list cap enforced helper-side" 'MAX_APPS' src/helper/ebpf.rs
 require "fixed hand-assembled program" 'fn build_program' src/helper/ebpf.rs
 require "app names validated helper-side" 'fn valid_app_name' src/profile.rs
 require "app mark distinct from wireguard mark" 'APP_FW_MARK' src/helper/ebpf.rs
+require "split mark distinct from wireguard and app marks" 'SPLIT_FW_MARK' src/helper/ebpf.rs
+require "split mark separation invariant tested" 'marks_are_pairwise_distinct' src/helper/ebpf.rs
 require "uplink DNS pin count capped" 'MAX_DNS_SERVERS' src/helper/wireguard.rs
 require "resolv.conf trust checked before DNS pinning" 'group/other-writable resolv.conf' src/helper/wireguard.rs
+
+echo "=== Inverse split tunnel (connect --split) ==="
+# Excluded applications are marked 0xca6e and looked up in the main table
+# at a priority before the tunnel diversion rule, with a fail-closed
+# `unreachable` companion so a failed main-table lookup never falls through
+# into the tunnel. The dns_nat redirect carries a meta mark guard in split
+# mode so excluded applications keep resolving directly.
+require "split exclude rule looks up the main table" 'fn split_main_rule_args' src/helper/wireguard.rs
+require "split fail-closed unreachable companion" 'fn split_unreachable_rule_args' src/helper/wireguard.rs
+require "split rule priorities ordered before diversion" 'SPLIT_RULE_PRIORITY_UNREACHABLE' src/profile.rs
+require "dns redirect guarded against the excluded mark" 'meta mark != ' src/helper/wireguard.rs
+require "split and apps mutually exclusive helper-side" 'mutually exclusive' src/helper/wireguard.rs
 
 echo "=== Full-tunnel DNS (uplink queries redirected into the tunnel) ==="
 # On uplink-mode systems, applications reading resolv.conf directly send
