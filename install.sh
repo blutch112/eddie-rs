@@ -7,7 +7,8 @@
 # The script is idempotent: an existing /etc/eddie-rs/helper.toml is never
 # overwritten. It uses sudo only for the installation steps, never eval, and
 # only installs files whose origin is the local checkout (or a release archive
-# accompanied by SHA256SUMS, verified before installation).
+# accompanied by SHA256SUMS — mandatory for archives — verified before
+# installation, plus the cosign keyless signature when cosign is available).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -49,8 +50,33 @@ if [[ ! -x "${BIN_CLIENT}" || ! -x "${BIN_HELPER}" ]]; then
 fi
 [[ -x "${BIN_CLIENT}" && -x "${BIN_HELPER}" ]] || die "Binaries not found after the build."
 
-# If a SHA256SUMS file sits next to the binaries, verify before installing.
-if [[ -f "${BIN_DIR}/SHA256SUMS" ]]; then
+# Checksum verification. For the flat release-archive layout (binaries next
+# to this script) SHA256SUMS is MANDATORY: installing an unverified archive
+# is refused (issue #8). Source checkouts built locally (target/release)
+# have no published sums and are verified by the build itself; if a sums
+# file is present there, it is still verified.
+if [[ "${BIN_DIR}" == "${SCRIPT_DIR}" ]]; then
+    [[ -f "${BIN_DIR}/SHA256SUMS" ]] \
+        || die "SHA256SUMS not found next to the binaries; refusing to install an unverified release archive."
+    log "Verifying binary SHA256 checksums (mandatory for release archives)."
+    (cd "${BIN_DIR}" && sha256sum -c SHA256SUMS)
+    # Authenticity (issue #8): when the archive carries a cosign keyless
+    # signature, verify it — fail closed on any mismatch. The expected
+    # signer identity is this repository's release workflow (any v* tag).
+    if [[ -f "${BIN_DIR}/SHA256SUMS.sig" && -f "${BIN_DIR}/SHA256SUMS.pem" ]]; then
+        if command -v cosign >/dev/null; then
+            log "Verifying the cosign signature of SHA256SUMS."
+            cosign verify-blob \
+                --signature "${BIN_DIR}/SHA256SUMS.sig" \
+                --certificate "${BIN_DIR}/SHA256SUMS.pem" \
+                --certificate-oidc-issuer "https://github.com/login/oauth2" \
+                --certificate-identity-regexp "^https://github\\.com/blutch112/eddie-rs/\\.github/workflows/release\\.yml@refs/tags/v.*$" \
+                "${BIN_DIR}/SHA256SUMS"
+        else
+            warn "cosign not found: the SHA256SUMS signature could NOT be verified (checksums only). Install cosign to verify artifact authenticity."
+        fi
+    fi
+elif [[ -f "${BIN_DIR}/SHA256SUMS" ]]; then
     log "Verifying binary SHA256 checksums."
     (cd "${BIN_DIR}" && sha256sum -c SHA256SUMS)
 fi
