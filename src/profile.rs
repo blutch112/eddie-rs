@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Error, Result};
 use crate::MAX_PROFILE_BYTES;
@@ -162,8 +162,11 @@ impl WireGuardProfile {
         Ok(())
     }
 
-    pub fn to_wg_config(&self) -> String {
-        let mut output = format!("[Interface]\nPrivateKey = {}\n", self.private_key);
+    pub fn to_wg_config(&self) -> Zeroizing<String> {
+        // The private key goes straight into the zeroized output buffer:
+        // no intermediate plain copy is ever created.
+        let mut output =
+            Zeroizing::new(format!("[Interface]\nPrivateKey = {}\n", self.private_key));
         if let Some(port) = self.listen_port {
             output.push_str(&format!("ListenPort = {port}\n"));
         }
@@ -171,7 +174,9 @@ impl WireGuardProfile {
         output.push_str("\n[Peer]\n");
         output.push_str(&format!("PublicKey = {}\n", self.peer.public_key));
         if let Some(key) = &self.peer.preshared_key {
-            output.push_str(&format!("PresharedKey = {key}\n"));
+            // The format! temporary carries the preshared key: zeroize it.
+            let line = Zeroizing::new(format!("PresharedKey = {key}\n"));
+            output.push_str(&line);
         }
         output.push_str(&format!(
             "AllowedIPs = {}\n",
@@ -266,8 +271,10 @@ pub fn parse(input: &str) -> Result<WireGuardProfile> {
         return Err(Error::Profile(tr!("profile too large").into_owned()));
     }
 
-    let mut interface: Option<BTreeMap<String, String>> = None;
-    let mut peers: Vec<BTreeMap<String, String>> = Vec::new();
+    // Directive values can carry the PrivateKey/PresharedKey: the maps hold
+    // zeroizing strings so every return path erases them (issue #11).
+    let mut interface: Option<BTreeMap<String, Zeroizing<String>>> = None;
+    let mut peers: Vec<BTreeMap<String, Zeroizing<String>>> = Vec::new();
     let mut section = Section::None;
 
     for (index, raw_line) in input.lines().enumerate() {
@@ -319,7 +326,10 @@ pub fn parse(input: &str) -> Result<WireGuardProfile> {
             Section::Interface => interface.as_mut().expect("interface initialized"),
             Section::Peer(index) => &mut peers[index],
         };
-        if target.insert(key, value.to_string()).is_some() {
+        if target
+            .insert(key, Zeroizing::new(value.to_string()))
+            .is_some()
+        {
             return Err(profile_line(line_number, &tr!("duplicate directive")));
         }
     }
@@ -411,7 +421,9 @@ pub fn read_file(path: &Path) -> Result<WireGuardProfile> {
             tr!("the profile must be owned by the current user").into_owned(),
         ));
     }
-    let mut content = String::new();
+    // Zeroizing from the start of reading: the buffer holds the
+    // PrivateKey/PresharedKey and is erased on every return path.
+    let mut content = Zeroizing::new(String::new());
     file.take(MAX_PROFILE_BYTES as u64 + 1)
         .read_to_string(&mut content)?;
     if content.len() > MAX_PROFILE_BYTES {
@@ -427,7 +439,7 @@ enum Section {
     Peer(usize),
 }
 
-fn ensure_known(values: &BTreeMap<String, String>, allowed: &[&str]) -> Result<()> {
+fn ensure_known(values: &BTreeMap<String, Zeroizing<String>>, allowed: &[&str]) -> Result<()> {
     for key in values.keys() {
         if !allowed.contains(&key.as_str()) {
             return Err(Error::Profile(trf!(
@@ -439,15 +451,15 @@ fn ensure_known(values: &BTreeMap<String, String>, allowed: &[&str]) -> Result<(
     Ok(())
 }
 
-fn required<'a>(values: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str> {
+fn required<'a>(values: &'a BTreeMap<String, Zeroizing<String>>, key: &str) -> Result<&'a str> {
     values
         .get(key)
-        .map(String::as_str)
+        .map(|value| value.as_str())
         .ok_or_else(|| Error::Profile(trf!("missing required directive '{0}'", key)))
 }
 
-fn optional<'a>(values: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
-    values.get(key).map(String::as_str)
+fn optional<'a>(values: &'a BTreeMap<String, Zeroizing<String>>, key: &str) -> Option<&'a str> {
+    values.get(key).map(|value| value.as_str())
 }
 
 fn parse_networks(value: &str) -> Result<Vec<IpNet>> {
@@ -493,7 +505,8 @@ fn parse_number<T: std::str::FromStr>(name: &str, value: &str) -> Result<T> {
 }
 
 fn validate_key(name: &str, value: &str) -> Result<()> {
-    match BASE64.decode(value) {
+    // The decoded raw key is secret material: zeroize the temporary.
+    match BASE64.decode(value).map(Zeroizing::new) {
         Ok(bytes) if bytes.len() == 32 => Ok(()),
         _ => Err(Error::Profile(trf!(
             "{0} must be a 32-byte Base64 key",
@@ -582,5 +595,30 @@ mod tests {
     #[test]
     fn reject_invalid_keys() {
         assert!(parse(&valid_profile().replace(&BASE64.encode([1_u8; 32]), "courte")).is_err());
+    }
+
+    #[test]
+    fn wg_config_is_returned_zeroizing() {
+        // Compile-time tripwire (issue #11): the generated WireGuard
+        // configuration carries the PrivateKey/PresharedKey and must stay a
+        // zeroizing buffer so the helper erases it after `wg setconf`.
+        let profile = parse(&valid_profile()).expect("valid profile");
+        let config: Zeroizing<String> = profile.to_wg_config();
+        assert!(config.contains("PrivateKey = "));
+        assert!(config.contains("PresharedKey = "));
+    }
+
+    #[test]
+    fn parse_errors_never_echo_key_material() {
+        let private = BASE64.encode([1_u8; 32]);
+        // Duplicate directive: the error names the line, never the value.
+        let duplicated =
+            valid_profile().replace("MTU = 1420", &format!("MTU = 1420\nPrivateKey = {private}"));
+        let error = parse(&duplicated).expect_err("duplicate refused");
+        assert!(!error.to_string().contains(&private), "leak: {error}");
+        // Unknown directive: the error names the directive, never its value.
+        let unknown = valid_profile().replace("MTU = 1420", &format!("Unknown = {private}"));
+        let error = parse(&unknown).expect_err("unknown refused");
+        assert!(!error.to_string().contains(&private), "leak: {error}");
     }
 }

@@ -161,7 +161,8 @@ fn command_init(
         }
     };
     let password = if password_stdin {
-        let mut line = String::new();
+        // Zeroizing from the read itself: the raw line holds the password.
+        let mut line = Zeroizing::new(String::new());
         std::io::stdin().read_line(&mut line)?;
         Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_string())
     } else {
