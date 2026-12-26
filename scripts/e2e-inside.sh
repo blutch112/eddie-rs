@@ -199,6 +199,7 @@ ip route del 198.51.100.0/24 dev lo
 # connect --apps must fail closed and roll back every resource it created ---
 mkdir -p /tmp/eddie-rs-e2e-client
 printf 'apps = ["vpnapp"]\n' >/tmp/eddie-rs-e2e-client/apps.toml
+chmod 600 /tmp/eddie-rs-e2e-client/apps.toml
 if ./target/debug/eddie-rs --config /tmp/eddie-rs-e2e-client/airvpn.toml --socket "${SOCKET}" \
     connect --profile /tmp/eddie-rs-e2e.conf --apps; then
     echo "app-mode connect unexpectedly succeeded while bpf is unavailable" >&2
@@ -229,6 +230,7 @@ if nft list table inet eddie_rs >/dev/null 2>&1; then
 fi
 # An empty selection is refused client-side before anything reaches the helper.
 printf 'apps = []\n' >/tmp/eddie-rs-e2e-client/apps.toml
+chmod 600 /tmp/eddie-rs-e2e-client/apps.toml
 if ./target/debug/eddie-rs --config /tmp/eddie-rs-e2e-client/airvpn.toml --socket "${SOCKET}" \
     connect --profile /tmp/eddie-rs-e2e.conf --apps 2>/tmp/eddie-rs-e2e-empty.err; then
     echo "app-mode connect unexpectedly succeeded with an empty selection" >&2
@@ -242,6 +244,7 @@ rm -f /tmp/eddie-rs-e2e-empty.err
 # (interface, exclude rules, diversion rule, dns_nat table, journaled
 # state) ---
 printf 'excluded = ["vpnapp"]\n' >/tmp/eddie-rs-e2e-client/split.toml
+chmod 600 /tmp/eddie-rs-e2e-client/split.toml
 if ./target/debug/eddie-rs --config /tmp/eddie-rs-e2e-client/airvpn.toml --socket "${SOCKET}" \
     connect --profile /tmp/eddie-rs-e2e.conf --split; then
     echo "split-mode connect unexpectedly succeeded while bpf is unavailable" >&2
@@ -275,6 +278,7 @@ cmp -s /etc/resolv.conf /tmp/eddie-rs-e2e-resolv.fixture || fail_with_logs
 # An empty exclusion selection is refused client-side before anything
 # reaches the helper.
 printf 'excluded = []\n' >/tmp/eddie-rs-e2e-client/split.toml
+chmod 600 /tmp/eddie-rs-e2e-client/split.toml
 if ./target/debug/eddie-rs --config /tmp/eddie-rs-e2e-client/airvpn.toml --socket "${SOCKET}" \
     connect --profile /tmp/eddie-rs-e2e.conf --split 2>/tmp/eddie-rs-e2e-empty.err; then
     echo "split-mode connect unexpectedly succeeded with an empty selection" >&2
