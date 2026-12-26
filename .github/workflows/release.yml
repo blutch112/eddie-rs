@@ -70,11 +70,34 @@ jobs:
     environment: release
     permissions:
       contents: write
+      # cosign keyless signing (Fulcio OIDC) and SLSA provenance attestation.
+      id-token: write
+      attestations: write
     steps:
       - name: Download release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-artifacts
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+        with:
+          cosign_version: '2.4.1'
+
+      - name: Sign SHA256SUMS (keyless — Fulcio certificate + Rekor log)
+        # Signing happens only in this environment-gated job, after approval.
+        # The signature authenticates the checksums, which authenticate the
+        # binaries (issue #8).
+        run: |
+          cosign sign-blob --yes \
+            --output-signature SHA256SUMS.sig \
+            --output-certificate SHA256SUMS.pem \
+            SHA256SUMS
+
+      - name: Attest build provenance (SLSA)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: 'eddie-rs-*-x86_64-unknown-linux-musl.tar.gz'
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -83,3 +106,5 @@ jobs:
           files: |
             eddie-rs-*-x86_64-unknown-linux-musl.tar.gz
             SHA256SUMS
+            SHA256SUMS.sig
+            SHA256SUMS.pem
