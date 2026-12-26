@@ -122,16 +122,57 @@ copy_completion "${SCRIPT_DIR}/examples/completions/eddie-rs.fish" \
     /usr/share/fish/vendor_completions.d /etc/fish/completions eddie-rs.fish
 
 # --- 5. User configuration ---------------------------------------------------
+# Created as the target user, never as root: under `sudo ./install.sh` the
+# whole script runs as root, and root-owned files in the user's home would
+# lock the user out of their own configuration (issue #13).
 USER_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/eddie-rs"
+AS_USER=()
 if [[ -n "${SUDO_USER:-}" ]]; then
     USER_HOME="$(getent passwd "${SUDO_USER}" | cut -d: -f6)"
     USER_CONFIG_DIR="${USER_HOME}/.config/eddie-rs"
+    # runuser (util-linux) is always available to root; fall back to sudo -u.
+    if command -v runuser >/dev/null; then
+        AS_USER=(runuser -u "${SUDO_USER}" --)
+    else
+        AS_USER=(sudo -u "${SUDO_USER}")
+    fi
 fi
-mkdir -p "${USER_CONFIG_DIR}"
-[[ -f "${USER_CONFIG_DIR}/airvpn.toml" ]] || cp "${SCRIPT_DIR}/examples/airvpn.toml" "${USER_CONFIG_DIR}/airvpn.toml"
-if [[ ! -f "${USER_CONFIG_DIR}/airvpn-credentials.toml" ]]; then
-    cp "${SCRIPT_DIR}/examples/airvpn-credentials.toml" "${USER_CONFIG_DIR}/airvpn-credentials.toml"
-    chmod 600 "${USER_CONFIG_DIR}/airvpn-credentials.toml"
+"${AS_USER[@]}" mkdir -p "${USER_CONFIG_DIR}"
+if [[ -n "${SUDO_USER:-}" ]]; then
+    # Copy as root with explicit ownership and modes: the target user may be
+    # unable to read SCRIPT_DIR (e.g. an admin installing from /root or from
+    # another user's home), and root-side cp would leave root-owned files in
+    # the user's home (issue #13). install -o/-g/-m guarantees both properties.
+    TARGET_GROUP="$(id -gn "${SUDO_USER}")"
+    # Root must never write through a symlink planted in the user's home.
+    for d in "${USER_HOME}/.config" "${USER_CONFIG_DIR}"; do
+        [[ -L "${d}" ]] && die "refusing symlinked config path: ${d}"
+    done
+    # Repair a root-owned config dir left by a 0.5.0 install (issue #13).
+    [[ "$(stat -c %u "${USER_CONFIG_DIR}")" == "0" ]] \
+        && chown "${SUDO_USER}:${TARGET_GROUP}" "${USER_CONFIG_DIR}"
+    [[ "$(stat -c %u "${USER_CONFIG_DIR}")" == "${TARGET_UID}" ]] \
+        || die "config dir not owned by ${SUDO_USER}: ${USER_CONFIG_DIR}"
+    [[ -f "${USER_CONFIG_DIR}/airvpn.toml" ]] || \
+        install -o "${SUDO_USER}" -g "${TARGET_GROUP}" -m 0644 \
+            "${SCRIPT_DIR}/examples/airvpn.toml" "${USER_CONFIG_DIR}/airvpn.toml"
+    if [[ ! -f "${USER_CONFIG_DIR}/airvpn-credentials.toml" ]]; then
+        install -o "${SUDO_USER}" -g "${TARGET_GROUP}" -m 0600 \
+            "${SCRIPT_DIR}/examples/airvpn-credentials.toml" "${USER_CONFIG_DIR}/airvpn-credentials.toml"
+    fi
+    # Repair root-owned existing files left by a 0.5.0 install (issue #13).
+    for f in airvpn.toml airvpn-credentials.toml; do
+        p="${USER_CONFIG_DIR}/${f}"
+        if [[ -f "${p}" && ! -L "${p}" && "$(stat -c %u "${p}")" == "0" ]]; then
+            chown "${SUDO_USER}:${TARGET_GROUP}" "${p}"
+        fi
+    done
+else
+    [[ -f "${USER_CONFIG_DIR}/airvpn.toml" ]] || cp "${SCRIPT_DIR}/examples/airvpn.toml" "${USER_CONFIG_DIR}/airvpn.toml"
+    if [[ ! -f "${USER_CONFIG_DIR}/airvpn-credentials.toml" ]]; then
+        cp "${SCRIPT_DIR}/examples/airvpn-credentials.toml" "${USER_CONFIG_DIR}/airvpn-credentials.toml"
+        chmod 600 "${USER_CONFIG_DIR}/airvpn-credentials.toml"
+    fi
 fi
 
 cat <<EOF
