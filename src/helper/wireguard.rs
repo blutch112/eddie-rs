@@ -714,7 +714,21 @@ impl<R: CommandRunner> WireGuardManager<R> {
     /// file yields no server.
     fn discover_dns_servers(&self) -> Vec<IpAddr> {
         let path = &self.resolv_conf;
-        let Ok(metadata) = fs::metadata(path) else {
+        // Issue #9: open the file exactly once — the metadata checks and the
+        // read below all apply to the same opened descriptor, closing the
+        // time-of-check/time-of-use window between a metadata() call and a
+        // later read_to_string() re-open. Symlinks are still followed (the
+        // systemd-resolved stub is a legitimate symlink): every check below
+        // applies to the final opened file.
+        use std::io::Read as _;
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "cannot open resolv.conf; DNS pinning skipped");
+                return Vec::new();
+            }
+        };
+        let Ok(metadata) = file.metadata() else {
             return Vec::new();
         };
         // The file must not be writable by group or others: otherwise any
@@ -729,12 +743,35 @@ impl<R: CommandRunner> WireGuardManager<R> {
             );
             return Vec::new();
         }
+        // Issue #9: ownership validation. Same rule as the approved-ancestor
+        // checks in helper::system: owned by root or by the helper's
+        // effective uid. The helper refuses to start unless it runs as root,
+        // so in production this is identical to root-only ownership (a
+        // user-owned resolv.conf can never pin DNS servers); it also lets
+        // the tests run unprivileged.
+        if metadata.uid() != 0 && metadata.uid() != current_uid() {
+            tracing::warn!(
+                path = %path.display(),
+                uid = metadata.uid(),
+                "refusing to pin DNS servers from a resolv.conf not owned by root or the helper"
+            );
+            return Vec::new();
+        }
         if metadata.len() > MAX_RESOLV_CONF_BYTES {
             tracing::warn!(path = %path.display(), "resolv.conf too large; DNS pinning skipped");
             return Vec::new();
         }
-        match fs::read_to_string(path) {
-            Ok(content) => parse_resolv_conf(&content),
+        // Bounded read from the same descriptor that was checked above.
+        let mut content = String::new();
+        match file
+            .take(MAX_RESOLV_CONF_BYTES + 1)
+            .read_to_string(&mut content)
+        {
+            Ok(_) if content.len() as u64 <= MAX_RESOLV_CONF_BYTES => parse_resolv_conf(&content),
+            Ok(_) => {
+                tracing::warn!(path = %path.display(), "resolv.conf grew while reading; DNS pinning skipped");
+                Vec::new()
+            }
             Err(error) => {
                 tracing::warn!(%error, path = %path.display(), "cannot read resolv.conf; DNS pinning skipped");
                 Vec::new()
