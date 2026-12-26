@@ -74,13 +74,31 @@ echo "=== Application split tunneling (eBPF) ==="
 # the comm name list, validated and capped helper-side. The app mark stays
 # distinct from the WireGuard mark, and the inverse-split mark stays
 # distinct from both, so a program left behind by a crashed helper is inert
-# in every other mode.
+# in every other mode. Issue #6: the program gates the comm lookup on the
+# single allowed UID patched into the bytecode (cross-UID marking is
+# impossible), and the attach is guarded: BPF_PROG_QUERY verifies the root
+# cgroup socket-creation slot is empty before attaching (an existing
+# attachment — foreign or stale — is never replaced blindly; the query needs
+# no CAP_SYS_ADMIN, verified on kernels 6.1/6.8/7.2 with the helper's exact
+# capability set). The attach then carries BPF_F_ALLOW_OVERRIDE so a later
+# default (flags=0) attach by another component is refused with EPERM instead
+# of silently replacing our program. BPF_F_REPLACE is refused by the kernel
+# with EINVAL for this attach type (verified on 6.1/6.8/7.2) and must not
+# come back.
 require "application list cap enforced helper-side" 'MAX_APPS' src/helper/ebpf.rs
 require "fixed hand-assembled program" 'fn build_program' src/helper/ebpf.rs
 require "app names validated helper-side" 'fn valid_app_name' src/profile.rs
 require "app mark distinct from wireguard mark" 'APP_FW_MARK' src/helper/ebpf.rs
 require "split mark distinct from wireguard and app marks" 'SPLIT_FW_MARK' src/helper/ebpf.rs
 require "split mark separation invariant tested" 'marks_are_pairwise_distinct' src/helper/ebpf.rs
+require "marking program gates on the allowed UID" 'BPF_FUNC_GET_CURRENT_UID_GID' src/helper/ebpf.rs
+require "UID gate invariant tested" 'program_is_fixed_and_patches_only_the_map_fd_mark_and_uid' src/helper/ebpf.rs
+require "dedicated UID plumbed from the helper config" 'allowed_uid' src/helper/server.rs
+require "attach guard queries the cgroup slot before attaching" 'fn query_marking_attachments' src/helper/ebpf.rs
+require "bpf query command wired for the attach guard" 'BPF_PROG_QUERY' src/helper/ebpf.rs
+require "attach guard fails closed on an occupied slot" 'already attached to the root cgroup socket-creation hook' src/helper/ebpf.rs
+require "attach flag pinned after the empty-slot check" 'BPF_F_ALLOW_OVERRIDE' src/helper/ebpf.rs
+forbid "BPF_F_REPLACE is unusable for cgroup sock_create (EINVAL on 6.1/6.8/7.2)" 'BPF_F_REPLACE' src/helper/ebpf.rs
 require "uplink DNS pin count capped" 'MAX_DNS_SERVERS' src/helper/wireguard.rs
 require "resolv.conf trust checked before DNS pinning" 'group/other-writable resolv.conf' src/helper/wireguard.rs
 

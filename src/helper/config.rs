@@ -94,6 +94,14 @@ impl HelperConfig {
     pub fn allows_uid(&self, uid: u32) -> bool {
         self.allowed_uids.contains(&uid)
     }
+
+    /// The single UID this helper is dedicated to, or `None` when the
+    /// configuration is invalid. `validate()` guarantees exactly one entry;
+    /// the eBPF marking program patches this UID into its bytecode so only
+    /// processes of the allowed user can be marked (issue #6).
+    pub fn allowed_uid(&self) -> Option<u32> {
+        (self.allowed_uids.len() == 1).then(|| self.allowed_uids[0])
+    }
 }
 
 #[cfg(test)]
@@ -124,5 +132,16 @@ mod tests {
         let mut relative = config();
         relative.socket_path = PathBuf::from("relative/helper.sock");
         assert!(relative.validate().is_err());
+    }
+
+    #[test]
+    fn allowed_uid_returns_the_single_dedicated_uid() {
+        assert_eq!(config().allowed_uid(), Some(1000));
+        let mut empty = config();
+        empty.allowed_uids.clear();
+        assert_eq!(empty.allowed_uid(), None);
+        let mut multiple = config();
+        multiple.allowed_uids = vec![1000, 1001];
+        assert_eq!(multiple.allowed_uid(), None);
     }
 }
