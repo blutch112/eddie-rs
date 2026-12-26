@@ -112,6 +112,21 @@ require "nft table journaled for cleanup" 'state.firewall = true' src/helper/wir
 forbid "helper never rewrites resolv.conf" 'fn configure_resolv_conf|fn replace_file|ResolvConfBackup' src/helper/wireguard.rs
 require "helper sandbox keeps /etc read-only" 'ProtectSystem=strict' examples/eddie-rs-helper.service
 
+echo "=== Zeroization of temporary secret copies (issue #11) ==="
+# Zeroization must cover the temporary copies, not only the final
+# structures: serialized credentials TOML, parsed credentials fields,
+# Base64 association encoders, profile parser maps and read buffer, key
+# validation decode, generated wg config and the POST body/ciphertext.
+require "parsed credentials file zeroizes on drop" 'impl Drop for CredentialsFile' src/airvpn/credentials.rs
+require "credentials TOML serialization is zeroized" 'let content = Zeroizing::new\(' src/airvpn/credentials.rs
+require "assoc encoders zeroize Base64 temporaries" 'Zeroizing::new\(BASE64.encode' src/airvpn/crypto.rs
+require "profile parser maps hold zeroizing values" 'BTreeMap<String, Zeroizing<String>>' src/profile.rs
+require "profile read buffer is zeroized from the start" 'let mut content = Zeroizing::new' src/profile.rs
+require "wg config output is a zeroizing buffer" 'fn to_wg_config\(&self\) -> Zeroizing<String>' src/profile.rs
+require "key validation decodes into a zeroizing buffer" 'BASE64.decode\(value\).map\(Zeroizing::new\)' src/profile.rs
+require "POST body carrying credentials is zeroized" 'let body = Zeroizing::new' src/airvpn/mod.rs
+require "bootstrap response ciphertext is zeroized" 'let ciphertext = Zeroizing::new' src/airvpn/mod.rs
+
 echo
 if [[ "${FAIL}" -eq 0 ]]; then
     echo "All static security tripwires passed."

@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::airvpn::files::{read_private_file, write_private_file};
 use crate::error::{Error, Result};
@@ -35,6 +35,21 @@ struct CredentialsFile {
     password: String,
 }
 
+impl CredentialsFile {
+    /// Zeroizes both fields. Called by `Drop` on every return path,
+    /// including the error paths where the parsed values are discarded.
+    fn zeroize_secrets(&mut self) {
+        self.login.zeroize();
+        self.password.zeroize();
+    }
+}
+
+impl Drop for CredentialsFile {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 #[derive(Serialize)]
 struct CredentialsRef<'a> {
     login: &'a str,
@@ -50,14 +65,17 @@ pub fn write_credentials(path: &Path, login: &str, password: &str) -> Result<()>
             tr!("login and password must not be empty").into_owned(),
         ));
     }
-    let content = toml::to_string(&CredentialsRef { login, password })
-        .map_err(|error| Error::Config(trf!("credentials serialization: {0}", error)))?;
+    // The serialized TOML contains the password: keep the buffer zeroized.
+    let content = Zeroizing::new(
+        toml::to_string(&CredentialsRef { login, password })
+            .map_err(|error| Error::Config(trf!("credentials serialization: {0}", error)))?,
+    );
     write_private_file(path, content.as_bytes())
 }
 
 pub fn read_credentials(path: &Path) -> Result<Credentials> {
     let content = read_private_file(path, MAX_CREDENTIALS_BYTES)?;
-    let parsed: CredentialsFile = toml::from_str(&content).map_err(|_error| {
+    let mut parsed: CredentialsFile = toml::from_str(&content).map_err(|_error| {
         // Include no detail from the TOML error: its rendering may contain
         // an excerpt of the offending line, hence the password.
         Error::Config(trf!("invalid TOML credentials file ({0})", path.display()))
@@ -68,9 +86,11 @@ pub fn read_credentials(path: &Path) -> Result<Credentials> {
             path.display()
         )));
     }
+    // Move the fields out (leaving empty strings behind for `Drop` to
+    // zeroize) so the returned credentials own the only remaining copies.
     Ok(Credentials {
-        login: Zeroizing::new(parsed.login),
-        password: Zeroizing::new(parsed.password),
+        login: Zeroizing::new(std::mem::take(&mut parsed.login)),
+        password: Zeroizing::new(std::mem::take(&mut parsed.password)),
     })
 }
 
@@ -126,5 +146,32 @@ mod tests {
         let error = read_credentials(&path).expect_err("invalid TOML");
         let message = error.to_string();
         assert!(!message.contains("mot-de-passe-secret"), "leak: {message}");
+    }
+
+    #[test]
+    fn write_then_read_round_trip() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("credentials.toml");
+        write_credentials(&path, "foo", "bar").expect("write");
+        let credentials = read_credentials(&path).expect("read back");
+        assert_eq!(credentials.login.as_str(), "foo");
+        assert_eq!(credentials.password.as_str(), "bar");
+    }
+
+    #[test]
+    fn parsed_credentials_file_zeroizes_its_secrets() {
+        // Tripwire: this stays true only while CredentialsFile implements
+        // Drop (plain String/Vec do not), so removing the impl fails here.
+        assert!(std::mem::needs_drop::<CredentialsFile>());
+        let mut file = CredentialsFile {
+            login: "foo".to_string(),
+            password: "mot-de-passe-secret".to_string(),
+        };
+        // Exercise the exact zeroization `Drop` performs, while the buffers
+        // are still alive and observable (reading freed memory would be
+        // undefined behavior).
+        file.zeroize_secrets();
+        assert!(!file.login.contains("foo"));
+        assert!(!file.password.contains("mot-de-passe-secret"));
     }
 }

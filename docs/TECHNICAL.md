@@ -46,7 +46,8 @@ journaled state survives a service restart.
 - WireGuard configuration passed through a sealed `memfd`, with no key file on
   disk;
 - credentials and key cache in `0600` with `O_NOFOLLOW`, atomic writes,
-  zeroized secrets;
+  zeroized secrets, including temporary copies (parser maps, encoders,
+  generated configuration — best-effort, see `SECURITY.md`);
 - runtime internationalization: all user-facing strings are English in the
   source and translated at runtime (French catalog in `src/i18n/catalog/`);
   the language is detected from `EDDIE_RS_LANG`/`LC_ALL`/`LC_MESSAGES`/`LANG`;
@@ -519,7 +520,7 @@ DNS server of the same family. Properties:
 
 ## Validation performed
 
-- 147 unit, CLI and integration tests under Podman (clippy `-D warnings`,
+- 172 unit, CLI and integration tests under Podman (clippy `-D warnings`,
   `cargo fmt --check` clean), plus the privileged E2E namespace and the
   static security tripwires — all re-run in CI on every push
   (`.github/workflows/ci.yml`, `.github/workflows/security.yml`);

@@ -199,18 +199,20 @@ impl<T: Transport> AirVpnClient<T> {
 
         let wrapped = crypto::wrap_session(&self.public_key, &session)?;
         let encrypted = crypto::encrypt_params(&session, &full.0);
-        let body = format!(
-            "s={}&d={}",
-            percent_encode(&BASE64.encode(&wrapped)),
-            percent_encode(&BASE64.encode(&encrypted))
-        );
+        // Every encoding step carries (encrypted) credential material:
+        // keep each temporary zeroized (issue #11).
+        let wrapped_b64 = Zeroizing::new(BASE64.encode(&wrapped));
+        let encrypted_b64 = Zeroizing::new(BASE64.encode(&encrypted));
+        let s_part = Zeroizing::new(percent_encode(&wrapped_b64));
+        let d_part = Zeroizing::new(percent_encode(&encrypted_b64));
+        let body = Zeroizing::new(format!("s={}&d={}", s_part.as_str(), d_part.as_str()));
 
-        let ciphertext = self.transport.post_form(
+        let ciphertext = Zeroizing::new(self.transport.post_form(
             url,
             body.as_bytes(),
             self.config.timeout,
             self.config.max_response_bytes,
-        )?;
+        )?);
         let xml = crypto::decrypt_response(&session, &ciphertext)?;
         check_envelope(&xml)?;
         Ok(xml)

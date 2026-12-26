@@ -73,26 +73,32 @@ impl SessionKey {
 
 /// Serializes text parameters in Eddie's format:
 /// `base64(key):base64(value)\n` for each entry, in the given order.
+/// The output buffer and every Base64 temporary are zeroized: the encoded
+/// values carry the credentials.
 pub fn encode_assoc(params: &[(String, String)]) -> Zeroizing<Vec<u8>> {
-    let mut output = String::new();
+    let mut output: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     for (key, value) in params {
-        output.push_str(&BASE64.encode(key.as_bytes()));
-        output.push(':');
-        output.push_str(&BASE64.encode(value.as_bytes()));
-        output.push('\n');
+        let encoded_key = Zeroizing::new(BASE64.encode(key.as_bytes()));
+        let encoded_value = Zeroizing::new(BASE64.encode(value.as_bytes()));
+        output.extend_from_slice(encoded_key.as_bytes());
+        output.push(b':');
+        output.extend_from_slice(encoded_value.as_bytes());
+        output.push(b'\n');
     }
-    Zeroizing::new(output.into_bytes())
+    output
 }
 
 fn encode_assoc_bytes(params: &[(&str, &[u8])]) -> Zeroizing<Vec<u8>> {
-    let mut output = String::new();
+    let mut output: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     for (key, value) in params {
-        output.push_str(&BASE64.encode(key.as_bytes()));
-        output.push(':');
-        output.push_str(&BASE64.encode(value));
-        output.push('\n');
+        let encoded_key = Zeroizing::new(BASE64.encode(key.as_bytes()));
+        let encoded_value = Zeroizing::new(BASE64.encode(value));
+        output.extend_from_slice(encoded_key.as_bytes());
+        output.push(b':');
+        output.extend_from_slice(encoded_value.as_bytes());
+        output.push(b'\n');
     }
-    Zeroizing::new(output.into_bytes())
+    output
 }
 
 /// Decodes the `base64(key):base64(value)\n` format (used by the test mock).
@@ -278,6 +284,17 @@ pub(crate) mod tests {
         assert_eq!(decoded[0].1, b"user");
         assert_eq!(decoded[1].0, "login");
         assert_eq!(decoded[1].1, b"foo");
+    }
+
+    #[test]
+    fn assoc_encoders_return_zeroizing_buffers() {
+        // Compile-time tripwire (issue #11): the encoders must keep
+        // returning zeroizing buffers so the Base64-encoded credentials
+        // are erased from memory on drop.
+        let encoded: Zeroizing<Vec<u8>> = encode_assoc(&[("login".to_string(), "foo".to_string())]);
+        assert!(!encoded.is_empty());
+        let encoded_bytes: Zeroizing<Vec<u8>> = encode_assoc_bytes(&[("key", b"secret")]);
+        assert!(!encoded_bytes.is_empty());
     }
 
     #[test]

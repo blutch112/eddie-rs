@@ -9,7 +9,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
-use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::helper::ebpf::{BpfAttachment, BpfOps, SysBpf, APP_FW_MARK, MAX_APPS, SPLIT_FW_MARK};
@@ -474,7 +473,9 @@ impl<R: CommandRunner> WireGuardManager<R> {
             )?;
         }
 
-        let config = Zeroizing::new(profile.to_wg_config());
+        // to_wg_config returns a zeroizing buffer: the configuration
+        // carrying the private key is erased once wg has read the memfd.
+        let config = profile.to_wg_config();
         let memory = MemoryFile::new(config.as_bytes())?;
         self.run_checked(
             Program::Wg,
