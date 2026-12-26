@@ -13,7 +13,10 @@ A modern rewrite of [Eddie](https://github.com/AirVPN/Eddie), **WireGuard only**
 - **Security-first** — your AirVPN credentials are protected by a key pinned
   in the binary (Eddie accepts a key delivered by the server, which an
   attacker on the network can replace to steal them), the connection
-  authorization fails closed, and WireGuard keys never touch the disk.
+  authorization fails closed, and the helper handles the generated
+  WireGuard configuration only in memory (sealed memfd). The AirVPN cache
+  and user-supplied profiles can hold private keys on disk, always stored
+  mode 0600.
 - **Proven** — validated with a real AirVPN account on Fedora, Ubuntu and
   Debian.
 
