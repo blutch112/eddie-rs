@@ -26,6 +26,7 @@ mod transport;
 #[cfg(test)]
 mod fixtures;
 
+pub(crate) use build::is_dangerous_endpoint;
 pub use build::{build_profile, ConnectOptions, IpLayer, DEFAULT_PERSISTENT_KEEPALIVE};
 pub use cache::Cache;
 pub use config::{set_default_key, Config};

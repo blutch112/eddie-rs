@@ -128,6 +128,11 @@ pub fn select_best(
             server.entry_error.is_none()
                 && server.warning_closed.is_empty()
                 && !server.ips_entry.is_empty()
+                // Issue #12: the first entry IP is what gets probed — never
+                // shortlist (or probe) an endpoint that the profile
+                // validation would refuse anyway (loopback, private,
+                // link-local, multicast, unspecified or mapped addresses).
+                && !crate::airvpn::is_dangerous_endpoint(server.ips_entry[0])
                 && country
                     .as_ref()
                     .is_none_or(|code| server.country_code.eq_ignore_ascii_case(code))
@@ -372,5 +377,60 @@ mod tests {
             Some(2.2)
         );
         assert_eq!(parse_ping_average("no statistics here"), None);
+    }
+
+    /// Records every probed address so tests can assert that no dangerous
+    /// endpoint ever reaches the prober (issue #12).
+    struct RecordingProber {
+        probed: Mutex<Vec<IpAddr>>,
+    }
+
+    impl Prober for RecordingProber {
+        fn probe(&self, ip: IpAddr) -> Option<f64> {
+            self.probed.lock().unwrap().push(ip);
+            Some(1.0)
+        }
+
+        fn available(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn dangerous_endpoints_are_never_probed_or_shortlisted() {
+        // Issue #12: loopback, private, link-local, multicast, unspecified
+        // and IPv4-mapped candidates must be excluded before any probe.
+        let manifest = make_manifest(vec![
+            server("Loopback4", "ch", "127.0.0.1", Some(0), Some(9999)),
+            server("Private", "ch", "10.0.0.5", Some(0), Some(9999)),
+            server("LinkLocal", "ch", "169.254.1.1", Some(0), Some(9999)),
+            server("Multicast", "ch", "224.0.0.1", Some(0), Some(9999)),
+            server("Unspecified", "ch", "0.0.0.0", Some(0), Some(9999)),
+            server("Loopback6", "ch", "::1", Some(0), Some(9999)),
+            server("UniqueLocal", "ch", "fd00::1", Some(0), Some(9999)),
+            server("Mapped", "ch", "::ffff:192.0.2.1", Some(0), Some(9999)),
+            server("Legit", "ch", "192.0.2.10", Some(5), Some(1000)),
+        ]);
+        let prober = RecordingProber {
+            probed: Mutex::new(Vec::new()),
+        };
+        let selection = select_best(&manifest, None, &prober).expect("selection");
+        assert_eq!(selection.server, "Legit");
+        let probed = prober.probed.lock().unwrap();
+        assert_eq!(probed.len(), 1, "only the legitimate candidate is probed");
+        assert!(!crate::airvpn::is_dangerous_endpoint(probed[0]));
+    }
+
+    #[test]
+    fn all_dangerous_candidates_yield_no_usable_server() {
+        let manifest = make_manifest(vec![
+            server("Loopback4", "ch", "127.0.0.1", Some(0), Some(1)),
+            server("Private", "ch", "192.168.1.1", Some(0), Some(1)),
+        ]);
+        let prober = RecordingProber {
+            probed: Mutex::new(Vec::new()),
+        };
+        assert!(select_best(&manifest, None, &prober).is_err());
+        assert!(prober.probed.lock().unwrap().is_empty());
     }
 }

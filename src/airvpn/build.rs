@@ -223,8 +223,13 @@ fn validate_interface_address(ip: IpAddr) -> Result<()> {
 /// generic checks of `WireGuardProfile::validate()`. Documentation ranges
 /// (TEST-NET) and shared ranges (CGNAT) are not filtered: they are not local
 /// dangers, and test fixtures use them.
-fn validate_airvpn_endpoint(ip: IpAddr) -> Result<()> {
-    let invalid = match ip {
+/// Returns true when an address must never be contacted as an AirVPN
+/// endpoint: loopback, unspecified, multicast, broadcast, link-local,
+/// private (RFC 1918 / ULA) or IPv4-mapped. Shared with the automatic
+/// server selector so candidates are validated **before** any latency
+/// probe is sent (issue #12).
+pub(crate) fn is_dangerous_endpoint(ip: IpAddr) -> bool {
+    match ip {
         IpAddr::V4(v4) => {
             v4.is_loopback()
                 || v4.is_unspecified()
@@ -241,8 +246,11 @@ fn validate_airvpn_endpoint(ip: IpAddr) -> Result<()> {
                 || v6.is_unicast_link_local()
                 || v6.to_ipv4_mapped().is_some()
         }
-    };
-    if invalid {
+    }
+}
+
+fn validate_airvpn_endpoint(ip: IpAddr) -> Result<()> {
+    if is_dangerous_endpoint(ip) {
         return Err(Error::AirVpn(trf!(
             "AirVPN endpoint refused (non-global unicast IP): {0}",
             ip
