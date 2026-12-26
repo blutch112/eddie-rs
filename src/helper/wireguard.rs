@@ -743,17 +743,23 @@ impl<R: CommandRunner> WireGuardManager<R> {
             );
             return Vec::new();
         }
-        // Issue #9: ownership validation. Same rule as the approved-ancestor
-        // checks in helper::system: owned by root or by the helper's
-        // effective uid. The helper refuses to start unless it runs as root,
-        // so in production this is identical to root-only ownership (a
-        // user-owned resolv.conf can never pin DNS servers); it also lets
-        // the tests run unprivileged.
-        if metadata.uid() != 0 && metadata.uid() != current_uid() {
+        // Issue #9: ownership validation. The file must be owned by root, by
+        // the helper's effective uid, or by the systemd-resolve(d) system
+        // account that legitimately manages the resolver configuration on
+        // systemd-resolved systems (e.g. Debian's /etc/resolv.conf symlink
+        // targets /run/systemd/resolve/resolv.conf, owned by systemd-resolve;
+        // refusing it broke DNS pins in application mode on such systems).
+        // Any other owner — in particular a regular user account — is
+        // refused: a user-owned resolv.conf could pin arbitrary addresses
+        // outside the tunnel for marked processes. The helper refuses to
+        // start unless it runs as root, so in production the root/current-uid
+        // arms are identical to root-only ownership; they also let the tests
+        // run unprivileged.
+        if !resolv_conf_owner_trusted(metadata.uid()) {
             tracing::warn!(
                 path = %path.display(),
                 uid = metadata.uid(),
-                "refusing to pin DNS servers from a resolv.conf not owned by root or the helper"
+                "refusing to pin DNS servers from a resolv.conf owned by an untrusted account"
             );
             return Vec::new();
         }
@@ -1324,6 +1330,51 @@ fn valid_device_name(dev: &str) -> bool {
         && dev
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Returns whether a resolv.conf owner uid is trusted for DNS pinning:
+/// root, the helper's effective uid, or the systemd-resolve(d) system
+/// account that manages the resolver configuration on systemd-resolved
+/// systems. Any other owner — in particular a regular user account — is
+/// refused (issue #9): a user-owned resolv.conf could pin arbitrary
+/// addresses outside the tunnel for marked processes.
+fn resolv_conf_owner_trusted(uid: u32) -> bool {
+    if uid == 0 || uid == current_uid() {
+        return true;
+    }
+    match owner_account_name(uid) {
+        Some(name) => name == "systemd-resolve" || name == "systemd-resolved",
+        None => false,
+    }
+}
+
+/// Looks up the login name of a uid in the account database, or None when
+/// the uid has no account.
+fn owner_account_name(uid: u32) -> Option<String> {
+    // SAFETY: getpwuid_r is the reentrant getpwuid variant; `pwd` and
+    // `result` are valid out-pointers and `buf` is valid for `buflen`
+    // bytes. On success `result` is non-null and pw_name is a
+    // NUL-terminated string stored in `buf`.
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let mut buf = vec![0u8; 4096];
+        let rc = libc::getpwuid_r(
+            uid,
+            &mut pwd,
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut result,
+        );
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        Some(
+            std::ffi::CStr::from_ptr(pwd.pw_name)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
 }
 
 /// Parses the nameserver lines of a resolv.conf(5) file. Loopback,
@@ -2599,5 +2650,84 @@ nameserver 2001:db8::53 # inline comment
         // table, no redirect.
         let calls = manager.runner.calls();
         assert!(!calls.iter().any(|call| call.program == Program::Nft));
+    }
+
+    #[test]
+    fn resolv_conf_owner_trust_accepts_root_and_effective_uid() {
+        assert!(resolv_conf_owner_trusted(0));
+        assert!(resolv_conf_owner_trusted(current_uid()));
+    }
+
+    #[test]
+    fn resolv_conf_owner_trust_refuses_other_accounts() {
+        // nobody (65534) is a system account but not the resolver service:
+        // it must never be trusted to pin DNS servers. An uid without any
+        // account is refused as well (fail closed).
+        assert!(!resolv_conf_owner_trusted(65534));
+        assert!(!resolv_conf_owner_trusted(60001));
+    }
+
+    #[test]
+    fn resolv_conf_owner_trust_accepts_the_resolver_service_account() {
+        // systemd-resolve(d) legitimately owns the resolved configuration
+        // files on systemd-resolved systems; when the test system has no
+        // such account the lookup fails closed and there is nothing to assert.
+        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let uid = passwd.lines().find_map(|line| {
+            let mut fields = line.split(':');
+            let name = fields.next()?;
+            fields.next()?;
+            let uid: u32 = fields.next()?.parse().ok()?;
+            (name == "systemd-resolve" || name == "systemd-resolved").then_some(uid)
+        });
+        let Some(uid) = uid else { return };
+        assert!(resolv_conf_owner_trusted(uid));
+        let name = owner_account_name(uid).expect("account name");
+        assert!(name == "systemd-resolve" || name == "systemd-resolved");
+    }
+
+    #[test]
+    fn discover_dns_servers_enforces_owner_trust() {
+        // chown requires root; skip when the tests run unprivileged (the
+        // pure uid-trust tests above still cover the rule there).
+        if current_uid() != 0 {
+            return;
+        }
+        let (directory, manager) = manager(FakeRunner::default());
+        let resolv = directory.path().join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 10.0.2.3\n").expect("resolv.conf");
+        let manager = manager.with_resolv_conf(resolv.clone());
+        let chown = |uid: u32| {
+            use std::os::unix::ffi::OsStrExt as _;
+            let path = std::ffi::CString::new(resolv.as_os_str().as_bytes()).expect("path");
+            // SAFETY: path is a valid NUL-terminated string; chown does not
+            // retain the pointer.
+            let rc = unsafe { libc::chown(path.as_ptr(), uid, u32::MAX) };
+            assert_eq!(rc, 0, "chown failed");
+        };
+        // Owned by an untrusted account: no server is discovered.
+        chown(65534);
+        assert!(manager.discover_dns_servers().is_empty());
+        // Owned by root: discovered.
+        chown(0);
+        assert_eq!(
+            manager.discover_dns_servers(),
+            vec![IpAddr::from([10, 0, 2, 3])]
+        );
+        // Owned by the resolver service account when present: discovered.
+        let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+        if let Some(uid) = passwd.lines().find_map(|line| {
+            let mut fields = line.split(':');
+            let name = fields.next()?;
+            fields.next()?;
+            let uid: u32 = fields.next()?.parse().ok()?;
+            (name == "systemd-resolve" || name == "systemd-resolved").then_some(uid)
+        }) {
+            chown(uid);
+            assert_eq!(
+                manager.discover_dns_servers(),
+                vec![IpAddr::from([10, 0, 2, 3])]
+            );
+        }
     }
 }
