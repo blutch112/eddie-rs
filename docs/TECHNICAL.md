@@ -271,19 +271,34 @@ Mechanism:
   interactive checkbox list. The selection (process names) is saved in
   `apps.toml` next to the AirVPN configuration, mode `0600`.
 - On `connect --apps`, the root helper loads a **fixed, hand-assembled eBPF
-  program** (19 instructions, no user-supplied bytecode) and attaches it to
+  program** (23 instructions, no user-supplied bytecode) and attaches it to
   the root cgroup v2 at the socket-creation hook. For every new socket, the
-  program looks up the process name (comm, 15 characters max) in a hash map
-  holding the selection and, on match, sets the socket mark `0xca6d`. The
-  comm buffer is pre-zeroed so the lookup key is deterministic on every
-  kernel (older kernels use `strscpy`, which does not pad the buffer).
+  program first checks the current UID against the single `allowed_uids`
+  entry of `helper.toml` patched into the bytecode (`bpf_get_current_uid_gid`,
+  issue #6): a process of a **different UID is never marked**, whatever its
+  name. For processes of the allowed UID, it looks up the process name
+  (comm, 15 characters max) in a hash map holding the selection and, on
+  match, sets the socket mark `0xca6d`. The comm buffer is pre-zeroed so
+  the lookup key is deterministic on every kernel (older kernels use
+  `strscpy`, which does not pad the buffer).
 - A policy rule `fwmark 0xca6d lookup 51820` (priority 32764, IPv4 and IPv6)
   diverts only marked traffic into the WireGuard table. Unmarked traffic
   never touches the tunnel.
 - The helper keeps the program and map descriptors open for the session and
-  detaches the program on `disconnect`. The attach uses
-  `BPF_F_ALLOW_OVERRIDE`, so a program left behind by a crashed or restarted
-  helper is **replaced** (never stacked) on the next `connect --apps`.
+  detaches the program on `disconnect`. Before attaching, it **queries the
+  root cgroup socket-creation hook** (`BPF_PROG_QUERY`, no CAP_SYS_ADMIN
+  needed) and **fails closed** if any program is already attached there —
+  an existing attachment (foreign or stale) is never replaced blindly; the
+  error lists the attached program ids for manual detachment (bpftool) or a
+  reboot. The attach itself carries `BPF_F_ALLOW_OVERRIDE` (slot verified
+  empty): on the kernel's single-slot semantics (a new attach replaces the
+  existing program iff the flags match, mismatch → EPERM — verified on
+  kernels 6.1/6.8/7.2), a later default flags=0 attach by another component
+  is refused with EPERM instead of silently replacing our program.
+  `BPF_F_REPLACE` is unusable for this attach type (EINVAL on 6.1/6.8/7.2).
+  After a helper crash the stale program stays attached but inert and must
+  be detached manually or cleared by a reboot before the next app-mode
+  connect.
 - **DNS pinning**: a marked process creates its DNS query socket with the
   application mark, so queries to a non-loopback resolver would be diverted
   into the tunnel. The helper therefore pins each non-loopback nameserver of
@@ -299,6 +314,11 @@ Limitations, by design:
 - matching is on the **process name** (comm), not the binary path: wrapper
   launchers (flatpak, snap, `env` wrappers) may show a different name than
   expected — check `eddie-rs apps list` (column "Binary (process name)");
+- **comm matching is best-effort, not a security boundary** (issue #6): the
+  UID gate confines marking to the dedicated user, but any process of that
+  user can rename its comm (`prctl(PR_SET_NAME)`) to impersonate a
+  selected application and escape `--apps` routing; 15-byte truncation
+  also allows name collisions;
 - only **new** sockets are marked: restart an application after connecting if
   it was already running;
 - `--apps` refuses `--kill-switch` and `--keep-lan`;
@@ -331,8 +351,10 @@ Mechanism:
 - On `connect --split`, the root helper loads the same **fixed,
   hand-assembled eBPF program** as application mode, with a different mark
   constant patched in: `SPLIT_FW_MARK` `0xca6e` (see `src/helper/ebpf.rs`)
-  instead of `0xca6d`. The mark is a constant chosen by the helper, never
-  user input; the program stays 19 fixed instructions.
+  instead of `0xca6d`. The mark and the allowed-UID gate are constants
+  chosen by the helper, never user input; the program stays 23 fixed
+  instructions, and the UID gate (issue #6) confines marking to the
+  dedicated user.
 - Two policy rules per address family keep marked (excluded) traffic on the
   direct connection, at priorities **before** the tunnel diversion rule
   (32764):
@@ -352,7 +374,8 @@ Mechanism:
   every later mode: in full-tunnel mode the diversion rule
   `not fwmark 0xca6c` still matches `0xca6e`-marked sockets and sends them
   into the tunnel (no leak out of the VPN); the next app-mode or split-mode
-  attach replaces the stale program (`BPF_F_ALLOW_OVERRIDE`).
+  attach fails closed with a clear error instead of replacing the stale
+  program blindly (issue #6).
 - **DNS**: split mode is a full tunnel for everything else, so the
   uplink-mode `dns_nat` redirect exists too — but its rules carry a
   `meta mark != 0xca6e` guard in split mode: the direct DNS queries of
@@ -376,9 +399,12 @@ Mechanism:
   tunneled traffic too).
 
 Limitations, by design (same as application mode): matching is on the
-process name (comm), only **new** sockets are marked (restart excluded
-applications after connecting), wrapper launchers may show a different
-name; requires kernel >= 5.8 with cgroup v2.
+process name (comm) — best-effort inside the dedicated UID since issue #6:
+a same-UID process can spoof an excluded comm and keep the direct route,
+while a process of a **different UID can never be marked**; only **new**
+sockets are marked (restart excluded applications after connecting),
+wrapper launchers may show a different name; requires kernel >= 5.8 with
+cgroup v2.
 
 ## Local WireGuard profiles
 
@@ -520,7 +546,7 @@ DNS server of the same family. Properties:
 
 ## Validation performed
 
-- 172 unit, CLI and integration tests under Podman (clippy `-D warnings`,
+- 174 unit, CLI and integration tests under Podman (clippy `-D warnings`,
   `cargo fmt --check` clean), plus the privileged E2E namespace and the
   static security tripwires — all re-run in CI on every push
   (`.github/workflows/ci.yml`, `.github/workflows/security.yml`);
@@ -531,6 +557,16 @@ DNS server of the same family. Properties:
   application split tunneling (selected binary exits via AirVPN while
   non-selected traffic stays direct, including on Debian 12 in uplink DNS
   mode), helper restart recovery;
+- issue #6 battery on the same three VMs (real `connect --apps`/`--split`
+  sessions, server Achernar): cross-UID process with the excluded/selected
+  comm no longer marked (UID gate verified on kernels 6.1, 6.8 and 7.2),
+  same-UID comm spoofing still marked (documented best-effort limit),
+  foreign attachment on the root cgroup socket-creation hook → connect
+  fails closed with the query-guard error listing the program id, default
+  flags=0 foreign attach refused with EPERM while our program is attached,
+  helper crash (`kill -9`) → stale program inert, next connect fails closed
+  until manual detach (bpftool) or reboot, deliberate override attach by
+  root still replaces our program (documented residual risk);
 - full-tunnel DNS validated on Debian 12 (uplink-mode `resolv.conf`:
   dnat redirect created for both families, names resolved through the
   tunnel, `https://example.com` returns 200 through the tunnel,
@@ -541,7 +577,12 @@ DNS server of the same family. Properties:
   `SHA256SUMS` check.
 
 Honest remaining limits: no GUI; the helper serves a single UID by design;
-the AES-CBC-without-MAC malleability of the AirVPN bootstrap protocol
-(details in [SECURITY.md](../SECURITY.md)). All examples and tests use
-documentation IP ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) —
-never real account data.
+split-tunnel application matching is best-effort on the process comm inside
+that UID (a same-UID process can spoof a selected/excluded name via
+`prctl(PR_SET_NAME)` — issue #6; cross-UID marking is impossible since the
+UID gate); a privileged process deliberately attaching with the kernel's
+override flag can still replace the marking program (root can already
+reconfigure routing and nftables); the AES-CBC-without-MAC malleability of
+the AirVPN bootstrap protocol (details in [SECURITY.md](../SECURITY.md)).
+All examples and tests use documentation IP ranges (192.0.2.0/24,
+198.51.100.0/24, 203.0.113.0/24) — never real account data.

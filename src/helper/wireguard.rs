@@ -35,8 +35,9 @@ struct ActiveState {
     dns: bool,
     /// An eBPF application-marking program is attached to the root cgroup.
     /// Cleanup detaches it through the descriptors kept in memory; after a
-    /// helper restart those are gone and the attachment stays (inert without
-    /// the fwmark rule, replaced on the next app-mode attach).
+    /// helper restart those are gone and the attachment stays (inert
+    /// without the fwmark rule; the next app-mode attach fails closed
+    /// instead of replacing it blindly — issue #6).
     #[serde(default)]
     ebpf: bool,
     routes: Vec<RouteState>,
@@ -205,10 +206,15 @@ pub struct WireGuardManager<R> {
     runner: R,
     state_path: PathBuf,
     bpf: Box<dyn BpfOps>,
+    /// Single dedicated UID from `helper.toml` (`allowed_uids`), patched
+    /// into the eBPF marking program so only processes of the allowed user
+    /// can be marked (issue #6).
+    allowed_uid: u32,
     /// Live eBPF attachment of the current app-mode session, if any. The
     /// descriptors cannot be journaled to disk: after a helper restart the
     /// attachment is gone from memory while the cgroup attachment persists
-    /// (inert without the fwmark rule, replaced on the next attach).
+    /// (inert without the fwmark rule; the next attach fails closed with a
+    /// clear error instead of overriding it blindly — issue #6).
     attachment: Mutex<Option<BpfAttachment>>,
     /// resolv.conf(5) path used for uplink DNS discovery in application
     /// mode (overridable in tests).
@@ -216,11 +222,12 @@ pub struct WireGuardManager<R> {
 }
 
 impl<R: CommandRunner> WireGuardManager<R> {
-    pub fn new(runner: R, state_path: PathBuf) -> Result<Self> {
+    pub fn new(runner: R, state_path: PathBuf, allowed_uid: u32) -> Result<Self> {
         Ok(Self {
             runner,
             state_path,
             bpf: Box::new(SysBpf),
+            allowed_uid,
             attachment: Mutex::new(None),
             resolv_conf: PathBuf::from(RESOLV_CONF),
         })
@@ -228,11 +235,17 @@ impl<R: CommandRunner> WireGuardManager<R> {
 
     /// Constructor with an explicit bpf backend (unit tests use a fake that
     /// performs no syscall).
-    pub fn with_bpf(runner: R, state_path: PathBuf, bpf: Box<dyn BpfOps>) -> Result<Self> {
+    pub fn with_bpf(
+        runner: R,
+        state_path: PathBuf,
+        bpf: Box<dyn BpfOps>,
+        allowed_uid: u32,
+    ) -> Result<Self> {
         Ok(Self {
             runner,
             state_path,
             bpf,
+            allowed_uid,
             attachment: Mutex::new(None),
             resolv_conf: PathBuf::from(RESOLV_CONF),
         })
@@ -527,6 +540,14 @@ impl<R: CommandRunner> WireGuardManager<R> {
     /// attached (attach is the last fallible step), so the flag is cleared
     /// again to let the rollback skip the detach — a detach failure must
     /// never block the rest of the cleanup.
+    ///
+    /// Issue #6: the attach itself verifies with BPF_PROG_QUERY that the
+    /// root cgroup socket-creation slot is empty and fails closed if any
+    /// program (foreign or stale) is already attached — nothing is ever
+    /// replaced blindly. Defensive path: if a previous attachment is somehow
+    /// still live in memory (unreachable in the current flow — `apply`
+    /// refuses while a tunnel is registered and cleanup always takes the
+    /// attachment), it is detached through its kept descriptor first.
     fn arm_marking(
         &self,
         comms: &[[u8; COMM_LEN]],
@@ -535,7 +556,22 @@ impl<R: CommandRunner> WireGuardManager<R> {
     ) -> Result<()> {
         state.ebpf = true;
         self.write_state(Some(state))?;
-        match self.bpf.attach_marking(comms, mark) {
+        let previous = self
+            .attachment
+            .lock()
+            .map_err(|_| Error::Helper(tr!("application marking lock poisoned").into_owned()))?
+            .take();
+        if let Some(previous) = previous {
+            if let Err(error) = self.bpf.detach_marking(&previous) {
+                *self.attachment.lock().map_err(|_| {
+                    Error::Helper(tr!("application marking lock poisoned").into_owned())
+                })? = Some(previous);
+                state.ebpf = false;
+                self.write_state(Some(state))?;
+                return Err(error);
+            }
+        }
+        match self.bpf.attach_marking(comms, mark, self.allowed_uid) {
             Ok(attachment) => {
                 *self.attachment.lock().map_err(|_| {
                     Error::Helper(tr!("application marking lock poisoned").into_owned())
@@ -1023,7 +1059,8 @@ impl<R: CommandRunner> WireGuardManager<R> {
         // helper was restarted since the connect, the descriptors are gone
         // from memory: the cgroup attachment then persists but is inert (no
         // fwmark rule references the mark once the rules below are removed)
-        // and gets replaced on the next app-mode attach, so cleanup proceeds
+        // and the next app-mode attach fails closed with a clear error
+        // instead of replacing it blindly (issue #6), so cleanup proceeds
         // with a warning instead of blocking.
         if first_error.is_none() && state.ebpf {
             let attachment = self
@@ -1040,7 +1077,7 @@ impl<R: CommandRunner> WireGuardManager<R> {
                 }
                 None => {
                     tracing::warn!(
-                        "application marking program could not be detached (helper was restarted); it is inert without the fwmark rule and will be replaced on the next app-mode connect"
+                        "application marking program could not be detached (helper was restarted); it is inert without the fwmark rule and the next app-mode connect will fail closed until it is detached manually (for example with bpftool) or cleared by a reboot"
                     );
                 }
             }
@@ -1505,6 +1542,10 @@ mod tests {
     use super::*;
     use crate::profile;
 
+    /// Dedicated UID used by the test managers; the eBPF attach must
+    /// receive exactly this value (issue #6).
+    const TEST_ALLOWED_UID: u32 = 1000;
+
     #[derive(Debug, Clone)]
     struct Call {
         program: Program,
@@ -1646,8 +1687,12 @@ mod tests {
 
     fn manager(runner: FakeRunner) -> (tempfile::TempDir, WireGuardManager<FakeRunner>) {
         let directory = tempfile::tempdir().expect("tempdir");
-        let manager =
-            WireGuardManager::new(runner, directory.path().join("state.json")).expect("manager");
+        let manager = WireGuardManager::new(
+            runner,
+            directory.path().join("state.json"),
+            TEST_ALLOWED_UID,
+        )
+        .expect("manager");
         // Hermetic default: a loopback-stub resolv.conf inside the temp
         // directory, so full-tunnel applies never touch the host's real
         // /etc/resolv.conf. Tests exercising the rewrite override it with
@@ -1986,20 +2031,26 @@ mod tests {
     /// Fake bpf backend: records calls, performs no syscall.
     #[derive(Default)]
     struct FakeBpf {
-        attached: Mutex<Vec<(Vec<[u8; COMM_LEN]>, u32)>>,
+        #[allow(clippy::type_complexity)]
+        attached: Mutex<Vec<(Vec<[u8; COMM_LEN]>, u32, u32)>>,
         detaches: Mutex<usize>,
         fail_attach: Mutex<bool>,
     }
 
     impl BpfOps for FakeBpf {
-        fn attach_marking(&self, comms: &[[u8; COMM_LEN]], mark: u32) -> Result<BpfAttachment> {
+        fn attach_marking(
+            &self,
+            comms: &[[u8; COMM_LEN]],
+            mark: u32,
+            uid: u32,
+        ) -> Result<BpfAttachment> {
             if *self.fail_attach.lock().expect("fail_attach") {
                 return Err(Error::Helper("bpf unavailable".into()));
             }
             self.attached
                 .lock()
                 .expect("attached")
-                .push((comms.to_vec(), mark));
+                .push((comms.to_vec(), mark, uid));
             Ok(BpfAttachment::fake())
         }
 
@@ -2022,6 +2073,7 @@ mod tests {
             runner,
             directory.path().join("state.json"),
             Box::new(FakeBpfHandle(bpf.clone())),
+            TEST_ALLOWED_UID,
         )
         .expect("manager");
         // Hermetic default, like manager(): loopback-stub resolv.conf in
@@ -2037,8 +2089,13 @@ mod tests {
     struct FakeBpfHandle(std::sync::Arc<FakeBpf>);
 
     impl BpfOps for FakeBpfHandle {
-        fn attach_marking(&self, comms: &[[u8; COMM_LEN]], mark: u32) -> Result<BpfAttachment> {
-            self.0.attach_marking(comms, mark)
+        fn attach_marking(
+            &self,
+            comms: &[[u8; COMM_LEN]],
+            mark: u32,
+            uid: u32,
+        ) -> Result<BpfAttachment> {
+            self.0.attach_marking(comms, mark, uid)
         }
 
         fn detach_marking(&self, attachment: &BpfAttachment) -> Result<()> {
@@ -2095,6 +2152,8 @@ mod tests {
         assert_eq!(attached.len(), 1);
         assert_eq!(attached[0].0.len(), 2);
         assert_eq!(attached[0].1, APP_FW_MARK);
+        // Issue #6: the dedicated UID is passed to the attach.
+        assert_eq!(attached[0].2, TEST_ALLOWED_UID);
         assert_eq!(&attached[0].0[0][..7], b"firefox");
         assert_eq!(&attached[0].0[1][..8], b"chromium");
         // State records the eBPF attachment for cleanup.
@@ -2231,6 +2290,8 @@ mod tests {
         let attached = bpf.attached.lock().expect("attached");
         assert_eq!(attached.len(), 1);
         assert_eq!(attached[0].1, SPLIT_FW_MARK);
+        // Issue #6: the dedicated UID is passed to the attach.
+        assert_eq!(attached[0].2, TEST_ALLOWED_UID);
         assert_eq!(attached[0].0.len(), 2);
         assert_eq!(&attached[0].0[0][..7], b"firefox");
         // State records the eBPF attachment and the split rule entries.

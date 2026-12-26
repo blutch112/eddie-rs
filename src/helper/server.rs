@@ -40,7 +40,16 @@ pub fn run(config: HelperConfig) -> Result<()> {
     let socket = SocketGuard::bind(&config)?;
     socket.listener.set_nonblocking(true)?;
     let state_path = parent.join("state.json");
-    let manager = WireGuardManager::new(LinuxCommandRunner::new()?, state_path)?;
+    // The single dedicated UID, patched into the eBPF marking program so
+    // only processes of the allowed user can be marked (issue #6).
+    // `validate()` above guarantees exactly one entry.
+    let allowed_uid = config.allowed_uid().ok_or_else(|| {
+        Error::Config(
+            tr!("allowed_uids must contain exactly one UID: the helper is dedicated to a single user")
+                .into_owned(),
+        )
+    })?;
+    let manager = WireGuardManager::new(LinuxCommandRunner::new()?, state_path, allowed_uid)?;
 
     let running = Arc::new(AtomicBool::new(true));
     let signal_running = Arc::clone(&running);
@@ -312,7 +321,8 @@ mod tests {
         let (client, mut server) = UnixStream::pair().expect("pair");
         let directory = tempfile::tempdir().expect("tempdir");
         let manager =
-            WireGuardManager::new(NoSystem, directory.path().join("state.json")).expect("manager");
+            WireGuardManager::new(NoSystem, directory.path().join("state.json"), current_uid())
+                .expect("manager");
         handle_connection(&mut server, &config(unauthorized), &manager).expect("refusal");
         let payload = ipc::read_message(&client).expect("response");
         let response: Response = serde_json::from_slice(&payload).expect("JSON");
@@ -325,7 +335,8 @@ mod tests {
         client.write_all(b"{json invalide}\n").expect("request");
         let directory = tempfile::tempdir().expect("tempdir");
         let manager =
-            WireGuardManager::new(NoSystem, directory.path().join("state.json")).expect("manager");
+            WireGuardManager::new(NoSystem, directory.path().join("state.json"), current_uid())
+                .expect("manager");
         handle_connection(&mut server, &config(current_uid()), &manager).expect("refusal");
         let payload = ipc::read_message(&client).expect("response");
         let response: Response = serde_json::from_slice(&payload).expect("JSON");

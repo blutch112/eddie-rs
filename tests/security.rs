@@ -173,6 +173,49 @@ fn split_mark_is_distinct_from_wireguard_and_application_marks() {
 }
 
 #[test]
+fn marking_program_gates_on_the_dedicated_uid_and_patches_only_three_constants() {
+    // Issue #6 invariant: the fixed marking program gates the comm lookup
+    // on the single allowed UID patched into the bytecode (a process of a
+    // different UID can never be marked, whatever its comm), and the only
+    // patched constants are the map fd, the mark and the UID.
+    use eddie_rs::helper::ebpf::{build_program, APP_FW_MARK, SPLIT_FW_MARK};
+    let base = build_program(100, APP_FW_MARK, 1000);
+    assert_eq!(
+        base.len(),
+        23,
+        "the fixed program keeps its documented instruction count"
+    );
+    // UID gate: get_current_uid_gid helper call, then the 32-bit
+    // comparison patched with the allowed UID.
+    assert_eq!(base[1].imm, 15, "bpf_get_current_uid_gid helper id");
+    assert_eq!(
+        base[2].imm, 1000,
+        "the allowed UID is patched into the gate"
+    );
+    assert_eq!(base[2].code, 0x16, "BPF_JMP32 | BPF_JEQ | BPF_K");
+    // A non-matching UID exits while still allowing socket creation
+    // (r0 = 1): only the mark is withheld, never the socket.
+    assert_eq!(base[3].imm, 1);
+    assert_eq!(base[4].code, 0x95, "BPF_JMP_EXIT");
+    // Only three constants are ever patched into the fixed bytecode.
+    let other_map = build_program(200, APP_FW_MARK, 1000);
+    let map_diffs: Vec<usize> = (0..base.len())
+        .filter(|&i| base[i] != other_map[i])
+        .collect();
+    assert_eq!(map_diffs, vec![12], "only the map fd load is patched");
+    let other_mark = build_program(100, SPLIT_FW_MARK, 1000);
+    let mark_diffs: Vec<usize> = (0..base.len())
+        .filter(|&i| base[i] != other_mark[i])
+        .collect();
+    assert_eq!(mark_diffs, vec![19], "only the mark store is patched");
+    let other_uid = build_program(100, APP_FW_MARK, 1001);
+    let uid_diffs: Vec<usize> = (0..base.len())
+        .filter(|&i| base[i] != other_uid[i])
+        .collect();
+    assert_eq!(uid_diffs, vec![2], "only the UID gate is patched");
+}
+
+#[test]
 fn split_rule_priorities_stay_ordered_before_the_diversion_rule() {
     // The exclude rules must be evaluated before the tunnel diversion
     // rule, and the fail-closed unreachable companion after the main

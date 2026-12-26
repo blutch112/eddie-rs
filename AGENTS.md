@@ -42,10 +42,15 @@ counts in sync with behavior changes.
 - `src/helper/` — root helper (single UID via `SO_PEERCRED`, no shell, fixed
   executable paths, journaled state, fail-closed cleanup).
 - `src/helper/ebpf.rs` — fixed hand-assembled eBPF socket-marking program
-  for application split tunneling and inverse split tunneling (19
+  for application split tunneling and inverse split tunneling (23
   instructions, comm buffer pre-zeroed for kernel 6.1 strscpy semantics;
-  legacy BPF_PROG_ATTACH with kept fds; the mark constant `0xca6d` /
-  `0xca6e` is patched in by the helper, never user input).
+  legacy BPF_PROG_ATTACH with kept fds; attach guarded by BPF_PROG_QUERY —
+  the socket-creation slot must be verified empty, existing attachments are
+  never replaced blindly — then attached with BPF_F_ALLOW_OVERRIDE so later
+  default flags=0 attaches are refused with EPERM; the mark constant
+  `0xca6d` / `0xca6e` and the allowed-UID gate are patched in by the helper,
+  never user input; comm matching is best-effort inside the dedicated UID,
+  see issue #6).
 - `src/helper/wireguard.rs` — tunnel apply/cleanup: dedicated routing table,
   policy rules (full-tunnel diversion 32764, application diversion, inverse
   split exclude pair 32760/32761 with fail-closed `unreachable`), Network
